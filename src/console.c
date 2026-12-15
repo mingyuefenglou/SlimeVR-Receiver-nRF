@@ -323,13 +323,6 @@ static void print_help(void)
 		"\n"
 	);
 
-	/* nini：LED 测试（bring-up，2026-12-15）。 */
-	printk(
-		"LED Test (bring-up):\n"
-		"  ledtest <red|green|blue|off>  Force one color channel full-on to check LED/pin mapping\n"
-		"\n"
-	);
-
 #if DFU_EXISTS
 	printk(
 		"Bootloader:\n"
@@ -945,7 +938,6 @@ static void console_thread(void)
 	const char command_channelauto[] = "channelauto";
 	const char command_rssi_scan[] = "rssi_scan";
 	const char command_send[] = "send";
-	const char command_ledtest[] = "ledtest";
 	const char command_help[] = "help";
 
 #if DFU_EXISTS
@@ -1170,23 +1162,6 @@ static void console_thread(void)
 			}
 		} else if (strcmp(argv[0], command_send) == 0) {
 			console_handle_send(arg, arg2, arg3, arg4, arg5);
-		} else if (strcmp(argv[0], command_ledtest) == 0) {
-			/* nini：LED 测试（bring-up）——指定颜色通道满占空点亮，核对物理灯珠/引脚映射。 */
-			if (argc == 2 && arg && strcmp(arg, "off") == 0) {
-				led_test_release();
-				printk("ledtest: off (normal LED behavior restored)\n");
-			} else if (argc == 2 && arg
-				   && (strcmp(arg, "red") == 0 || strcmp(arg, "green") == 0
-				       || strcmp(arg, "blue") == 0)) {
-				int ch = strcmp(arg, "red") == 0 ? 0 : (strcmp(arg, "green") == 0 ? 1 : 2);
-				if (led_test_force_channel(ch) == 0) {
-					printk("ledtest: %s (pwm channel %d) ON\n", arg, ch);
-				} else {
-					printk("ledtest: not supported on this board\n");
-				}
-			} else {
-				printk("Usage: ledtest <red|green|blue|off>\n");
-			}
 		}
 #if DFU_EXISTS
 		else if (strcmp(argv[0], command_dfu) == 0) {

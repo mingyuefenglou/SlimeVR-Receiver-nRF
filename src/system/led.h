@@ -49,10 +49,4 @@ enum sys_led_color {
 
 void set_led(enum sys_led_pattern led_pattern, int priority);
 
-/* nini：LED 测试（bring-up，2026-12-15）：满占空点亮单一颜色通道
- * （0=红 1=绿 2=蓝，与 pwm-led0/1/2 别名序一致），其余熄灭；led_test_release()
- * 恢复正常灯效。纯 RAM、重启不残留。 */
-int led_test_force_channel(int channel);
-void led_test_release(void);
-
 #endif

@@ -340,35 +340,6 @@ void set_led(enum sys_led_pattern led_pattern, int priority)
 #endif
 }
 
-/* nini：LED 测试（bring-up 工具，2026-12-15）：把指定颜色通道满占空点亮、其余熄灭，
- * 用来核对物理灯珠与引脚映射（receiver 绿灯归属判定）。先 OFF_FORCE 让 LED 线程播完
- * 全灭帧并静默（OFF 态线程进 sem 长等，不再周期性写 PWM），再按线程正常路径
- * led_pin_init() → 直写 PWM——否则当前灯效会覆盖。纯 RAM，重启不残留；
- * led_test_release() 或任意新灯效事件后恢复正常。 */
-int led_test_force_channel(int channel)
-{
-#if (LED_EXISTS || LED_STRIP_EXISTS) && PWM_LED_EXISTS && PWM_LED1_EXISTS && PWM_LED2_EXISTS
-	if (channel < 0 || channel > 2) {
-		return -EINVAL;
-	}
-	set_led(SYS_LED_PATTERN_OFF_FORCE, SYS_LED_PRIORITY_HIGHEST);
-	k_msleep(50); /* 等 LED 线程写完全灭帧并进入等待 */
-	led_pin_init();
-	pwm_set_pulse_dt(&pwm_led, channel == 0 ? pwm_led.period : 0);
-	pwm_set_pulse_dt(&pwm_led1, channel == 1 ? pwm_led1.period : 0);
-	pwm_set_pulse_dt(&pwm_led2, channel == 2 ? pwm_led2.period : 0);
-	return 0;
-#else
-	ARG_UNUSED(channel);
-	return -ENOTSUP;
-#endif
-}
-
-void led_test_release(void)
-{
-	set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
-}
-
 static void led_thread(void)
 {
 #if !LED_EXISTS && !LED_STRIP_EXISTS
