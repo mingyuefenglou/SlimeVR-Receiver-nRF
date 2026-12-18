@@ -2822,9 +2822,6 @@ static void esb_stats_thread(void)
 {
 	last_tps_print_time = k_uptime_get();
 	int64_t next_monitor_time = last_tps_print_time + TPS_MONITOR_INTERVAL_MS;
-#if CONFIG_NINI_LED_DAILY
-	uint8_t led_last_count = 0xFF;
-#endif
 
 	while (1) {
 		int64_t until_monitor = next_monitor_time - k_uptime_get();
@@ -2850,15 +2847,8 @@ static void esb_stats_thread(void)
 		next_monitor_time = (int64_t)now + TPS_MONITOR_INTERVAL_MS;
 
 #if CONFIG_NINI_LED_DAILY
-		/* nini: online count feeds the blue steady brightness; the blue state
-		 * source is re-published unconditionally every <=500ms (self-heal). */
-		{
-			uint8_t led_count = tdma_dynamic_active_count;
-			if (led_count != led_last_count) {
-				led_last_count = led_count;
-				led_set_tracker_count(led_count > 0 ? led_count : 1);
-			}
-		}
+		/* nini: blue state source (fresh-evidence online count, shutdown
+		 * confirmation) is re-published unconditionally every <=500ms. */
 		esb_led_sync();
 #endif
 
@@ -5512,19 +5502,62 @@ int esb_pop_pair(void)
 
 #if CONFIG_NINI_LED_DAILY
 /* nini blue comm-domain single state source (idempotent): fault OFF (red owns
- * the status slot) / pairing 20Hz / online steady-by-count / idle double beat.
+ * the status slot) / pairing 20Hz / online steady-by-count / offline OFF.
  * esb_stats_thread re-publishes it every <=500ms, so pairing hit, finish_pair,
- * fault recovery and clear all self-heal; nothing else writes the blue slot. */
+ * fault recovery and clear all self-heal; nothing else writes the blue slot.
+ * Online = any tracker with PING/data evidence fresher than TDMA_SHADOW_FRESH_MS
+ * (the TDMA layout count lags a loss by up to TDMA_SHADOW_LEAVE_GRACE_MS). */
+static uint8_t nini_fresh_tracker_count(uint32_t fresh_ms)
+{
+	uint32_t now_ms = k_uptime_get_32();
+	uint8_t count = 0;
+
+	for (uint8_t i = 0; i < stored_trackers && i < MAX_TRACKERS; i++) {
+		uint32_t seen_ms = (uint32_t)atomic_get(&tdma_shadow_last_seen_ms[i]);
+		if (seen_ms && (uint32_t)(now_ms - seen_ms) < fresh_ms) {
+			count++;
+		}
+	}
+	return count;
+}
+
+/* Shutdown-all confirmation: the SW0 handler sends SHUTDOWN and arms this;
+ * every tracker silent for NINI_SHUTDOWN_QUIET_MS = full-colour flash, some
+ * tracker still talking after NINI_SHUTDOWN_TIMEOUT_MS = red double blink. */
+#define NINI_SHUTDOWN_QUIET_MS 3000U
+#define NINI_SHUTDOWN_TIMEOUT_MS 20000
+static bool nini_shutdown_wait_active;
+static int64_t nini_shutdown_wait_started;
+
+void esb_led_shutdown_confirm(void)
+{
+	nini_shutdown_wait_started = k_uptime_get();
+	nini_shutdown_wait_active = true;
+}
+
 static void esb_led_sync(void)
 {
+	if (nini_shutdown_wait_active) {
+		if (nini_fresh_tracker_count(NINI_SHUTDOWN_QUIET_MS) == 0) {
+			nini_shutdown_wait_active = false;
+			set_led(SYS_LED_PATTERN_ONESHOT_FULL_COLOR, SYS_LED_PRIORITY_HIGHEST);
+		} else if (k_uptime_get() - nini_shutdown_wait_started >= NINI_SHUTDOWN_TIMEOUT_MS) {
+			nini_shutdown_wait_active = false;
+			set_led(SYS_LED_PATTERN_ONESHOT_FAIL, SYS_LED_PRIORITY_HIGHEST);
+		}
+	}
 	if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
 		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CONNECTION);
 	} else if (esb_pairing) {
 		set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
-	} else if (tdma_dynamic_active_count > 0) {
-		set_led(SYS_LED_PATTERN_CONNECT_HEARTBEAT, SYS_LED_PRIORITY_CONNECTION);
 	} else {
-		set_led(SYS_LED_PATTERN_IDLE_HEARTBEAT, SYS_LED_PRIORITY_CONNECTION);
+		uint8_t online = nini_fresh_tracker_count(TDMA_SHADOW_FRESH_MS);
+		if (online > 0) {
+			led_set_tracker_count(online);
+			set_led(SYS_LED_PATTERN_CONNECT_HEARTBEAT, SYS_LED_PRIORITY_CONNECTION);
+		} else {
+			set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CONNECTION);
+		}
 	}
 }
 #endif

@@ -322,6 +322,12 @@ static inline void esb_request_all_shutdown(void)
 	esb_send_remote_command_all(ESB_PONG_FLAG_SHUTDOWN);
 }
 
+#if CONFIG_NINI_LED_DAILY
+/* nini: arm the shutdown-all confirmation — full-colour once every tracker has
+ * gone silent, red double blink on timeout (resolved by esb_led_sync). */
+void esb_led_shutdown_confirm(void);
+#endif
+
 /* Peer relay coordinator (relay_coord.c). */
 #if defined(CONFIG_RELAY)
 #define ESB_RELAY_OTA_BEGIN_HOLD_MS 20000U

@@ -7,9 +7,11 @@
  * domain render concurrently:
  *   green  ACTIVE_PERSIST   300ms blip every 3s              always-on base
  *   blue   SHORT            20Hz square 25/25                pairing mode
- *   blue   CONNECT_HEARTBEAT steady 5000+500*(n-1)           >=1 tracker online
- *   blue   IDLE_HEARTBEAT   lub-dub 150/300/150/1200 (1.8s)  not pairing, none online
- *   all    ONESHOT_FULL_COLOR 1.2s triangle                  new tracker paired (hit)
+ *   blue   CONNECT_HEARTBEAT steady 5000+500*(n-1)           >=1 tracker online (fresh evidence)
+ *   blue   OFF                dark                            not pairing, none online
+ *   all    ONESHOT_FULL_COLOR 1.2s triangle                  new tracker paired (hit) /
+ *                                                          all trackers confirmed offline
+ *   red    ONESHOT_FAIL     200/200 x 2                      shutdown-all timed out
  *   red    ERROR_B          steady 10000                    connection error
  *   green  ONESHOT_PROGRESS 1.2s triangle, peak 7000
  *   green  ONESHOT_COMPLETE 1.2s triangle, peak 10000
@@ -18,8 +20,9 @@
  *   blue   ON 8000 press feedback; LONG 500/500 hold blink
  * Output = value * led_brightness_pptt / 10000 (default 80%), routed through
  * the physical-position -> semantic-colour binding, both NVS persisted.
- * Shapes follow the old NiNi_Slime_5883 receiver table (2026-12-18 user ruling:
- * lub-dub idle and steady red fault; no breathing).
+ * Shapes follow the old NiNi_Slime_5883 receiver table; 2026-12-19 user ruling:
+ * offline = blue off (no idle cue), red steady fault, green keep-alive blip is
+ * the network-phase master the trackers' green blip synchronises to.
  */
 
 #include "globals.h"
@@ -201,8 +204,9 @@ static uint32_t pattern_mask(enum sys_led_pattern p)
 	case SYS_LED_PATTERN_ON:
 	case SYS_LED_PATTERN_SHORT:
 	case SYS_LED_PATTERN_CONNECT_HEARTBEAT:
-	case SYS_LED_PATTERN_IDLE_HEARTBEAT:
 		return CH_B;
+	case SYS_LED_PATTERN_ONESHOT_FAIL: /* red only: keep-alive/link continue */
+		return CH_R;
 	case SYS_LED_PATTERN_ONESHOT_POWERON:
 	case SYS_LED_PATTERN_LONG:
 	case SYS_LED_PATTERN_ONESHOT_PROGRESS:
@@ -346,10 +350,15 @@ static uint32_t led_compute(enum led_ch ch, enum sys_led_pattern p, uint32_t *st
 		break;
 	}
 
-	case SYS_LED_PATTERN_IDLE_HEARTBEAT: { /* blue lub-dub: 150 on / 300 off / 150 on / 1200 off */
-		uint32_t phase = now % 1800U;
-		v = (phase < 150U || (phase >= 450U && phase < 600U)) ? 10000 : 0;
-		st = 25;
+	case SYS_LED_PATTERN_ONESHOT_FAIL: { /* red double blink: 200ms on / 200ms off x 2 */
+		uint32_t i = (*state)++;
+		if (i < 4) {
+			v = (i % 2 == 0) ? 10000 : 0;
+			st = 200;
+		} else {
+			led_oneshot_done(p);
+			st = 100;
+		}
 		break;
 	}
 

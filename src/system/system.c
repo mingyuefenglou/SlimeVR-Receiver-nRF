@@ -442,9 +442,24 @@ static void button_thread(void)
 			switch (num_presses)
 			{
 			case 1: // Shutdown all active trackers
+#if CONFIG_NINI_LED_DAILY
+				/* nini (2026-12-19): while pairing, one click exits pairing instead of
+				 * shutting trackers down; otherwise send SHUTDOWN and let esb_led_sync
+				 * confirm every tracker went silent before the full-colour flash. */
+				if (esb_pairing_is_active()) {
+					LOG_INF("Exit pairing mode requested (single click while pairing)");
+					esb_finish_pair();
+					set_led(SYS_LED_PATTERN_ONESHOT_PROGRESS, SYS_LED_PRIORITY_HIGHEST);
+					break;
+				}
+				LOG_INF("Shutdown all trackers requested (confirming)");
+				esb_request_all_shutdown();
+				esb_led_shutdown_confirm();
+#else
 				LOG_INF("Shutdown all trackers requested");
 				esb_request_all_shutdown();
 				set_led(SYS_LED_PATTERN_ONESHOT_POWEROFF, SYS_LED_PRIORITY_HIGHEST);
+#endif
 				break;
 
 			case 2: // Exit pairing mode

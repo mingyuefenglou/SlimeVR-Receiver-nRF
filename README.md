@@ -31,14 +31,14 @@ green P0.28 (ch0), blue P0.29 (ch2). Green and blue render concurrently:
 
 | State | LED | Shape |
 |---|---|---|
-| Keep-alive (base) | green | 300 ms blip every 3 s |
+| Keep-alive (base) | green | 300 ms blip every 3 s (network-phase master: paired trackers' green blips flash in step with it) |
 | Pairing mode | blue | 20 Hz square (25 ms on / 25 ms off) |
-| >=1 tracker online | blue | steady, brightness scales with online count 1..10 (50%..95%) |
-| Idle (not pairing, none online) | blue | lub-dub double blink: 150 ms on / 300 ms off / 150 ms on / 1.2 s off |
+| >=1 tracker online (packet evidence within 6 s) | blue | steady, brightness scales with online count 1..10 (50%..95%) |
+| Idle (not pairing, none online) | blue | off |
 | New tracker paired | full colour | 1.2 s triangle ramp up/down |
+| Shutdown all trackers (1 click, not pairing) | — | command sent, then once every tracker has been silent for 3 s: full-colour flash; red double blink if some tracker is still talking after 20 s |
 | Fault (connection error) | red | steady (blue/green suppressed) |
-| Shutdown all trackers (1 click) | full colour | 100 ms black + 1 s fade, then back to normal cues |
-| Exit pairing (2 clicks) / clear pairings (5 s hold) | green | single 1.2 s triangle |
+| Exit pairing (1 click while pairing, or 2 clicks) / clear pairings (5 s hold) | green | single 1.2 s triangle |
 
 Global brightness caps every output at once (default 80%; persisted in NVS):
 

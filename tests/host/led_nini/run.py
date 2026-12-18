@@ -40,7 +40,9 @@ def build():
     for name in ("set_led", "led_set_tracker_count", "set_led_brightness", "get_led_brightness",
                  "set_led_binding", "get_led_binding", "reset_led_binding"):
         parts.append(function(led, name))
-    parts.append(function(esb, "esb_led_sync"))
+    parts.append("\n".join(re.findall(r"^#define NINI_SHUTDOWN_(?:QUIET|TIMEOUT)_MS .*$", esb, re.M)))
+    for name in ("nini_fresh_tracker_count", "esb_led_shutdown_confirm", "esb_led_sync"):
+        parts.append(function(esb, name))
     return "\n\n".join(parts) + "\n"
 
 

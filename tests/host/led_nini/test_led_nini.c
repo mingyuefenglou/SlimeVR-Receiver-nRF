@@ -83,6 +83,21 @@ bool get_status(enum sys_status status)
 {
 	return status == SYS_STATUS_CONNECTION_ERROR && host_conn_error;
 }
+#define MAX_TRACKERS 16
+#define TDMA_SHADOW_FRESH_MS 6000U
+typedef long atomic_t;
+static long atomic_get(const atomic_t *target) { return *target; }
+static atomic_t tdma_shadow_last_seen_ms[MAX_TRACKERS];
+static uint8_t stored_trackers;
+/* esb.c file-scope shutdown-confirm state (the harness extracts functions only) */
+static bool nini_shutdown_wait_active;
+static int64_t nini_shutdown_wait_started;
+
+/* Fresh PING/data evidence for slot i as of `age_ms` ago (0 = never seen). */
+static void seen_ago(unsigned slot, uint32_t age_ms)
+{
+	tdma_shadow_last_seen_ms[slot] = age_ms ? (atomic_t)(host_now_ms - age_ms) : 0;
+}
 
 #include "production.inc"
 
@@ -113,6 +128,13 @@ static void host_reset(void)
 	host_nvs_bright_writes = 0;
 	memset(host_nvs_bind, 0, sizeof(host_nvs_bind));
 	host_nvs_bind_writes = 0;
+	host_conn_error = false;
+	esb_pairing = false;
+	tdma_dynamic_active_count = 0;
+	stored_trackers = 0;
+	memset(tdma_shadow_last_seen_ms, 0, sizeof(tdma_shadow_last_seen_ms));
+	nini_shutdown_wait_started = 0;
+	nini_shutdown_wait_active = false;
 }
 
 static uint32_t value_at(enum led_ch ch, enum sys_led_pattern p, uint32_t now)
@@ -125,30 +147,87 @@ static uint32_t value_at(enum led_ch ch, enum sys_led_pattern p, uint32_t now)
 static void test_state_table(void)
 {
 	host_reset();
-	esb_led_sync();
-	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_IDLE_HEARTBEAT);
-
-	tdma_dynamic_active_count = 1;
-	esb_led_sync();
-	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_CONNECT_HEARTBEAT);
-
-	tdma_dynamic_active_count = 3;
-	esb_led_sync();
-	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_CONNECT_HEARTBEAT);
-
-	tdma_dynamic_active_count = 0;
-	esb_pairing = true;
-	esb_led_sync();
-	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_SHORT);
-
-	host_conn_error = true;
+	/* offline (no fresh evidence): blue off */
 	esb_led_sync();
 	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_OFF);
 
+	/* online = fresh evidence (< TDMA_SHADOW_FRESH_MS); count feeds brightness */
+	stored_trackers = 1;
+	seen_ago(0, 1000);
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_CONNECT_HEARTBEAT);
+	assert(led_tracker_count == 1);
+	stored_trackers = 3;
+	seen_ago(1, 5000);
+	seen_ago(2, 7000); /* stale: outside the 6s evidence window */
+	esb_led_sync();
+	assert(led_tracker_count == 2);
+
+	/* pairing wins over online; fault wins over everything */
+	esb_pairing = true;
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_SHORT);
+	host_conn_error = true;
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_OFF);
 	host_conn_error = false;
 	esb_pairing = false;
+
+	/* evidence ages out -> blue off without waiting for the TDMA layout */
+	host_now_ms += 6500;
 	esb_led_sync();
-	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_IDLE_HEARTBEAT);
+	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_OFF);
+}
+
+static void test_shutdown_confirm(void)
+{
+	/* armed while a tracker is still talking: nothing flashed yet */
+	host_reset();
+	stored_trackers = 1;
+	seen_ago(0, 500);
+	esb_led_shutdown_confirm();
+	assert(nini_shutdown_wait_active);
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_HIGHEST] == SYS_LED_PATTERN_OFF);
+	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_CONNECT_HEARTBEAT);
+	assert(nini_shutdown_wait_active);
+
+	/* every tracker silent >= 3s: full-colour flash, wait cleared; blue stays on
+	 * until the evidence is older than TDMA_SHADOW_FRESH_MS (6s), then goes off */
+	host_now_ms += 3000;
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_HIGHEST] == SYS_LED_PATTERN_ONESHOT_FULL_COLOR);
+	assert(!nini_shutdown_wait_active);
+	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_CONNECT_HEARTBEAT);
+	host_now_ms += 3100;
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_CONNECTION] == SYS_LED_PATTERN_OFF);
+	/* idempotent once resolved */
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_HIGHEST] == SYS_LED_PATTERN_ONESHOT_FULL_COLOR);
+
+	/* timeout: a tracker keeps talking for 20s -> red double blink, wait cleared */
+	host_reset();
+	stored_trackers = 1;
+	esb_led_shutdown_confirm();
+	for (int i = 0; i < 39; i++) { /* 19.5s < 20s */
+		host_now_ms += 500;
+		seen_ago(0, 100); /* still talking */
+		esb_led_sync();
+		assert(led_patterns[SYS_LED_PRIORITY_HIGHEST] == SYS_LED_PATTERN_OFF);
+		assert(nini_shutdown_wait_active);
+	}
+	host_now_ms += 500;
+	seen_ago(0, 100);
+	esb_led_sync(); /* 20s timeout */
+	assert(led_patterns[SYS_LED_PRIORITY_HIGHEST] == SYS_LED_PATTERN_ONESHOT_FAIL);
+	assert(!nini_shutdown_wait_active);
+
+	/* no trackers at all: confirmed on the next sync */
+	host_reset();
+	esb_led_shutdown_confirm();
+	esb_led_sync();
+	assert(led_patterns[SYS_LED_PRIORITY_HIGHEST] == SYS_LED_PATTERN_ONESHOT_FULL_COLOR);
 }
 
 static void test_shapes(void)
@@ -179,17 +258,7 @@ static void test_shapes(void)
 	led_tracker_count = 0;
 	assert(value_at(LED_CH_B, SYS_LED_PATTERN_CONNECT_HEARTBEAT, 0) == 5000);
 
-	/* idle lub-dub: 150 on / 300 off / 150 on / 1200 off (1.8s), peak 10000 */
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 0) == 10000);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 149) == 10000);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 150) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 449) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 450) == 10000);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 599) == 10000);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 600) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 1799) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 1800) == 10000);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 1800 + 450) == 10000);
+	/* offline = blue off (no idle pattern): nothing to sample here */
 
 	/* fault: red steady; green/blue stay dark */
 	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 0) == 10000);
@@ -276,6 +345,25 @@ static void test_oneshots(void)
 	st = 201;
 	assert(led_compute(LED_CH_R, SYS_LED_PATTERN_ONESHOT_POWEROFF, &st, &step) == 0);
 	assert(led_patterns[0] == SYS_LED_PATTERN_OFF); /* cleared, NOT OFF_FORCE */
+
+	/* fail: red 200 on / 200 off x 2 (steps of 200ms), self-clears, red channel only */
+	host_reset();
+	led_patterns[0] = SYS_LED_PATTERN_ONESHOT_FAIL;
+	st = 0;
+	assert(led_compute(LED_CH_R, SYS_LED_PATTERN_ONESHOT_FAIL, &st, &step) == 10000);
+	assert(step == 200);
+	assert(led_compute(LED_CH_R, SYS_LED_PATTERN_ONESHOT_FAIL, &st, &step) == 0);
+	assert(led_compute(LED_CH_R, SYS_LED_PATTERN_ONESHOT_FAIL, &st, &step) == 10000);
+	assert(led_compute(LED_CH_R, SYS_LED_PATTERN_ONESHOT_FAIL, &st, &step) == 0);
+	assert(led_patterns[0] == SYS_LED_PATTERN_ONESHOT_FAIL);
+	assert(led_compute(LED_CH_R, SYS_LED_PATTERN_ONESHOT_FAIL, &st, &step) == 0);
+	assert(led_patterns[0] == SYS_LED_PATTERN_OFF);
+	enum sys_led_pattern fail_slots[SYS_LED_PATTERN_DEPTH] = {
+		SYS_LED_PATTERN_ONESHOT_FAIL, SYS_LED_PATTERN_OFF, SYS_LED_PATTERN_OFF, SYS_LED_PATTERN_OFF
+	};
+	assert(resolve_channel(fail_slots, LED_CH_R) == SYS_LED_PATTERN_ONESHOT_FAIL);
+	assert(resolve_channel(fail_slots, LED_CH_G) == SYS_LED_PATTERN_OFF);
+	assert(resolve_channel(fail_slots, LED_CH_B) == SYS_LED_PATTERN_OFF);
 }
 
 static void test_brightness_and_binding(void)
@@ -412,6 +500,7 @@ static void test_settings_validate(void)
 int main(void)
 {
 	test_state_table();
+	test_shutdown_confirm();
 	test_shapes();
 	test_oneshots();
 	test_brightness_and_binding();

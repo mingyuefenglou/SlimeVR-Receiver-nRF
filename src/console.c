@@ -364,6 +364,9 @@ static void print_help(void)
 	printk(
 		"Button Functions:\n"
 		"  Short press (1x):          Request shutdown of all active trackers\n"
+#if CONFIG_NINI_LED_DAILY
+		"  Short press (1x, pairing): Exit pairing mode (no shutdown command)\n"
+#endif
 		"  Quick press (2x):          Exit pairing mode\n"
 		"  Quick press (3x):          Enter pairing mode\n"
 		"  Long press (5s):           Clear all pairings\n"
