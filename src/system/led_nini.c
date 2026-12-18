@@ -8,9 +8,9 @@
  *   green  ACTIVE_PERSIST   300ms blip every 3s              always-on base
  *   blue   SHORT            20Hz square 25/25                pairing mode
  *   blue   CONNECT_HEARTBEAT steady 5000+500*(n-1)           >=1 tracker online
- *   blue   IDLE_HEARTBEAT   double beat @10s+@13s (20s grid) not pairing, none online
+ *   blue   IDLE_HEARTBEAT   lub-dub 150/300/150/1200 (1.8s)  not pairing, none online
  *   all    ONESHOT_FULL_COLOR 1.2s triangle                  new tracker paired (hit)
- *   red    ERROR_B          600 up / 600 down per 5s         connection error
+ *   red    ERROR_B          steady 10000                    connection error
  *   green  ONESHOT_PROGRESS 1.2s triangle, peak 7000
  *   green  ONESHOT_COMPLETE 1.2s triangle, peak 10000
  *   green  ONESHOT_POWERON  solid 1.2s
@@ -18,9 +18,8 @@
  *   blue   ON 8000 press feedback; LONG 500/500 hold blink
  * Output = value * led_brightness_pptt / 10000 (default 80%), routed through
  * the physical-position -> semantic-colour binding, both NVS persisted.
- * IDLE_HEARTBEAT uses k_uptime_get_32() % 20000: the receiver is the network
- * clock master, so its phase equals the trackers' network phase (same shape
- * and instant as the tracker LINK_WAIT double beat).
+ * Shapes follow the old NiNi_Slime_5883 receiver table (2026-12-18 user ruling:
+ * lub-dub idle and steady red fault; no breathing).
  */
 
 #include "globals.h"
@@ -347,46 +346,17 @@ static uint32_t led_compute(enum led_ch ch, enum sys_led_pattern p, uint32_t *st
 		break;
 	}
 
-	case SYS_LED_PATTERN_IDLE_HEARTBEAT: { /* blue double beat @10s+@13s on 20s grid */
-		uint32_t phase = now % 20000U;
-		if (phase >= 10000U && phase < 11200U) {
-			v = 5000U * (phase - 10000U) / 1200U;
-			st = 20;
-		} else if (phase >= 11200U && phase < 12400U) {
-			v = 5000U * (12400U - phase) / 1200U;
-			st = 20;
-		} else if (phase >= 13000U && phase < 14200U) {
-			v = 5000U * (phase - 13000U) / 1200U;
-			st = 20;
-		} else if (phase >= 14200U && phase < 15400U) {
-			v = 5000U * (15400U - phase) / 1200U;
-			st = 20;
-		} else {
-			v = 0;
-			st = 50;
-		}
+	case SYS_LED_PATTERN_IDLE_HEARTBEAT: { /* blue lub-dub: 150 on / 300 off / 150 on / 1200 off */
+		uint32_t phase = now % 1800U;
+		v = (phase < 150U || (phase >= 450U && phase < 600U)) ? 10000 : 0;
+		st = 25;
 		break;
 	}
 
-	case SYS_LED_PATTERN_ERROR_B: { /* fault: red deep breathing 600+600 per 5s */
-		if (ch != LED_CH_R) {
-			v = 0;
-			st = 100;
-			break;
-		}
-		uint32_t phase = now % 5000U;
-		if (phase < 600U) {
-			v = 10000U * phase / 600U;
-			st = 20;
-		} else if (phase < 1200U) {
-			v = 10000U * (1200U - phase) / 600U;
-			st = 20;
-		} else {
-			v = 0;
-			st = 50;
-		}
+	case SYS_LED_PATTERN_ERROR_B: /* fault: red steady (blue/green forced dark) */
+		v = (ch == LED_CH_R) ? 10000 : 0;
+		st = 100;
 		break;
-	}
 
 	default:
 		v = 0;

@@ -54,7 +54,7 @@ static int pwm_set_pulse_dt(const struct pwm_dt_spec *spec, uint32_t pulse)
 }
 
 /* ---- NVS capture ---- */
-#define LED_BIND_NVS 262
+#define LED_BIND_NVS 264
 #define LED_BRIGHT_NVS 263
 static uint8_t host_nvs_bright, host_nvs_bind[3];
 static unsigned host_nvs_bright_writes, host_nvs_bind_writes;
@@ -179,28 +179,22 @@ static void test_shapes(void)
 	led_tracker_count = 0;
 	assert(value_at(LED_CH_B, SYS_LED_PATTERN_CONNECT_HEARTBEAT, 0) == 5000);
 
-	/* idle double beat @10s+@13s on the 20s grid, peak 5000 */
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 9999) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 10600) == 2500);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 11200) == 5000);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 11800) == 2500);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 12400) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 12999) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 13000) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 13600) == 2500);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 14200) == 5000);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 15400) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 19999) == 0);
-	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 20000 + 10600) == 2500);
+	/* idle lub-dub: 150 on / 300 off / 150 on / 1200 off (1.8s), peak 10000 */
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 0) == 10000);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 149) == 10000);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 150) == 0);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 449) == 0);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 450) == 10000);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 599) == 10000);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 600) == 0);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 1799) == 0);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 1800) == 10000);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_IDLE_HEARTBEAT, 1800 + 450) == 10000);
 
-	/* fault: red deep breathing 600+600 per 5s; green/blue stay dark */
-	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 0) == 0);
-	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 300) == 5000);
+	/* fault: red steady; green/blue stay dark */
+	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 0) == 10000);
 	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 600) == 10000);
-	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 900) == 5000);
-	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 1200) == 0);
-	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 4999) == 0);
-	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 5000 + 300) == 5000);
+	assert(value_at(LED_CH_R, SYS_LED_PATTERN_ERROR_B, 4999) == 10000);
 	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ERROR_B, 600) == 0);
 	assert(value_at(LED_CH_B, SYS_LED_PATTERN_ERROR_B, 600) == 0);
 

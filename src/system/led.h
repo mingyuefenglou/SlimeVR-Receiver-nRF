@@ -44,7 +44,7 @@ enum sys_led_pattern {
 #if CONFIG_NINI_LED_DAILY
 	/* nini receiver three-channel patterns (led_nini.c only) */
 	SYS_LED_PATTERN_CONNECT_HEARTBEAT, // blue steady, brightness scales with online tracker count
-	SYS_LED_PATTERN_IDLE_HEARTBEAT,    // blue double beat @10s+@13s (20s wall grid)
+	SYS_LED_PATTERN_IDLE_HEARTBEAT,    // blue lub-dub double blink 150/300/150/1200ms
 	SYS_LED_PATTERN_ONESHOT_FULL_COLOR, // full-colour 1.2s triangle (pair hit)
 #endif
 };

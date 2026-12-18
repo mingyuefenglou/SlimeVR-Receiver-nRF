@@ -26,16 +26,17 @@ Use matching tracker, receiver, and host-tool versions for fork-specific feature
 ## Status LED (nini three-channel boards)
 
 Enabled by `CONFIG_NINI_LED_DAILY=y` (nini receiver board only; other boards keep
-the upstream legacy status LED engine). Green and blue render concurrently:
+the upstream legacy status LED engine). Board colour order: red P0.30 (pwm0 ch1),
+green P0.28 (ch0), blue P0.29 (ch2). Green and blue render concurrently:
 
 | State | LED | Shape |
 |---|---|---|
 | Keep-alive (base) | green | 300 ms blip every 3 s |
 | Pairing mode | blue | 20 Hz square (25 ms on / 25 ms off) |
 | >=1 tracker online | blue | steady, brightness scales with online count 1..10 (50%..95%) |
-| Idle (not pairing, none online) | blue | double beat @10s + @13s on a 20 s grid (same shape/phase as the tracker link beat) |
+| Idle (not pairing, none online) | blue | lub-dub double blink: 150 ms on / 300 ms off / 150 ms on / 1.2 s off |
 | New tracker paired | full colour | 1.2 s triangle ramp up/down |
-| Fault (connection error) | red | deep breathing 600 ms up + 600 ms down per 5 s (blue/green suppressed) |
+| Fault (connection error) | red | steady (blue/green suppressed) |
 | Shutdown all trackers (1 click) | full colour | 100 ms black + 1 s fade, then back to normal cues |
 | Exit pairing (2 clicks) / clear pairings (5 s hold) | green | single 1.2 s triangle |
 
