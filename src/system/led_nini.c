@@ -1,0 +1,611 @@
+/*
+ * nini receiver three-channel LED renderer (CONFIG_NINI_LED_DAILY).
+ *
+ * Replaces the legacy single-winner engine (src/system/led.c is excluded from
+ * the build when this option is set). Red/green/blue each get their own
+ * arbitration + phase machine, so the green keep-alive and the blue comm
+ * domain render concurrently:
+ *   green  ACTIVE_PERSIST   300ms blip every 3s              always-on base
+ *   blue   SHORT            20Hz square 25/25                pairing mode
+ *   blue   CONNECT_HEARTBEAT steady 5000+500*(n-1)           >=1 tracker online
+ *   blue   IDLE_HEARTBEAT   double beat @10s+@13s (20s grid) not pairing, none online
+ *   all    ONESHOT_FULL_COLOR 1.2s triangle                  new tracker paired (hit)
+ *   red    ERROR_B          600 up / 600 down per 5s         connection error
+ *   green  ONESHOT_PROGRESS 1.2s triangle, peak 7000
+ *   green  ONESHOT_COMPLETE 1.2s triangle, peak 10000
+ *   green  ONESHOT_POWERON  solid 1.2s
+ *   all    ONESHOT_POWEROFF 100ms black + 200x5ms fade      self-clears (no latch)
+ *   blue   ON 8000 press feedback; LONG 500/500 hold blink
+ * Output = value * led_brightness_pptt / 10000 (default 80%), routed through
+ * the physical-position -> semantic-colour binding, both NVS persisted.
+ * IDLE_HEARTBEAT uses k_uptime_get_32() % 20000: the receiver is the network
+ * clock master, so its phase equals the trackers' network phase (same shape
+ * and instant as the tracker LINK_WAIT double beat).
+ */
+
+#include "globals.h"
+
+#include <errno.h>
+#include <string.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pwm.h>
+#include <zephyr/kernel.h>
+#include <zephyr/pm/device.h>
+
+#include "led.h"
+#include "system.h"
+
+LOG_MODULE_REGISTER(led, LOG_LEVEL_INF);
+
+static void led_thread(void);
+/* 768: renderer + pwm driver + PM + boot NVS read on an MPU-guarded stack. */
+K_THREAD_DEFINE(led_thread_id, 768, led_thread, NULL, NULL, NULL, LED_THREAD_PRIORITY, 0, 0);
+
+#define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
+
+#if DT_NODE_HAS_PROP(ZEPHYR_USER_NODE, led_gpios)
+#define LED_EXISTS true
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(ZEPHYR_USER_NODE, led_gpios);
+#endif
+#if DT_NODE_EXISTS(DT_ALIAS(led0))
+#ifndef LED_EXISTS
+#define LED_EXISTS true
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+#else
+#define LED0_EXISTS true
+static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+#endif
+#endif
+#if DT_NODE_EXISTS(DT_ALIAS(led1))
+#define LED1_EXISTS true
+static const struct gpio_dt_spec led1 = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
+#endif
+#if DT_NODE_EXISTS(DT_ALIAS(led2))
+#define LED2_EXISTS true
+static const struct gpio_dt_spec led2 = GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios);
+#endif
+#if DT_NODE_EXISTS(DT_ALIAS(pwm_led0))
+#define PWM_LED_EXISTS true
+static const struct pwm_dt_spec pwm_led = PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0));
+#endif
+#if DT_NODE_EXISTS(DT_ALIAS(pwm_led1))
+#define PWM_LED1_EXISTS true
+static const struct pwm_dt_spec pwm_led1 = PWM_DT_SPEC_GET(DT_ALIAS(pwm_led1));
+#endif
+#if DT_NODE_EXISTS(DT_ALIAS(pwm_led2))
+#define PWM_LED2_EXISTS true
+static const struct pwm_dt_spec pwm_led2 = PWM_DT_SPEC_GET(DT_ALIAS(pwm_led2));
+#endif
+
+#if !(PWM_LED_EXISTS && PWM_LED1_EXISTS && PWM_LED2_EXISTS)
+#error "CONFIG_NINI_LED_DAILY requires three PWM LEDs (pwm-led0/1/2)"
+#endif
+
+static int led_pin_init(void)
+{
+	LOG_DBG("led_pin_init");
+#if LED_EXISTS
+	gpio_pin_configure_dt(&led, GPIO_OUTPUT);
+	gpio_pin_set_dt(&led, 0);
+#endif
+#if LED0_EXISTS
+	gpio_pin_configure_dt(&led0, GPIO_OUTPUT);
+	gpio_pin_set_dt(&led0, 0);
+#endif
+#if LED1_EXISTS
+	gpio_pin_configure_dt(&led1, GPIO_OUTPUT);
+	gpio_pin_set_dt(&led1, 0);
+#endif
+#if LED2_EXISTS
+	gpio_pin_configure_dt(&led2, GPIO_OUTPUT);
+	gpio_pin_set_dt(&led2, 0);
+#endif
+	return 0;
+}
+
+SYS_INIT(led_pin_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
+
+static void led_pin_reset(void)
+{
+	LOG_DBG("led_pin_reset");
+#if LED_EXISTS
+	gpio_pin_configure_dt(&led, GPIO_DISCONNECTED);
+#endif
+#if LED0_EXISTS
+	gpio_pin_configure_dt(&led0, GPIO_DISCONNECTED);
+#endif
+#if LED1_EXISTS
+	gpio_pin_configure_dt(&led1, GPIO_DISCONNECTED);
+#endif
+#if LED2_EXISTS
+	gpio_pin_configure_dt(&led2, GPIO_DISCONNECTED);
+#endif
+}
+
+static void led_suspend(void)
+{
+	LOG_DBG("led_suspend");
+#if defined(CONFIG_PM_DEVICE)
+	pm_device_action_run(pwm_led.dev, PM_DEVICE_ACTION_SUSPEND);
+	pm_device_action_run(pwm_led1.dev, PM_DEVICE_ACTION_SUSPEND);
+	pm_device_action_run(pwm_led2.dev, PM_DEVICE_ACTION_SUSPEND);
+#endif
+	led_pin_reset();
+}
+
+static void led_resume(void)
+{
+	LOG_DBG("led_resume");
+#if defined(CONFIG_PM_DEVICE)
+	pm_device_action_run(pwm_led.dev, PM_DEVICE_ACTION_RESUME);
+	pm_device_action_run(pwm_led1.dev, PM_DEVICE_ACTION_RESUME);
+	pm_device_action_run(pwm_led2.dev, PM_DEVICE_ACTION_RESUME);
+#endif
+	led_pin_init();
+}
+
+enum led_ch { LED_CH_R = 0, LED_CH_G = 1, LED_CH_B = 2, LED_CH_COUNT };
+
+#define CH_R (1u << LED_CH_R)
+#define CH_G (1u << LED_CH_G)
+#define CH_B (1u << LED_CH_B)
+#define CH_ALL (CH_R | CH_G | CH_B)
+
+struct led_channel {
+	enum sys_led_pattern pattern; /* pattern currently rendered on this channel */
+	uint32_t state;               /* phase state (oneshot step counter) */
+	uint32_t last_value;          /* last output value (pptt, before brightness) */
+};
+
+static struct led_channel chans[LED_CH_COUNT];
+static uint8_t led_tracker_count = 1; /* online count, clamped 1..10 */
+static uint16_t led_brightness_pptt = 8000; /* global cap = full-scale duty, 80% */
+/* Binding: physical position LED1/2/3 (= dts pwm-led0/1/2) -> semantic colour. */
+static uint8_t led_phys_color[LED_CH_COUNT] = {LED_CH_R, LED_CH_G, LED_CH_B};
+/* Physical position -> PWM device (matches dts pwm-led0/1/2). */
+static const struct pwm_dt_spec *const led_pwms[LED_CH_COUNT] = {&pwm_led, &pwm_led1, &pwm_led2};
+
+static enum sys_led_pattern led_patterns[SYS_LED_PATTERN_DEPTH] = {
+	[0 ... (SYS_LED_PATTERN_DEPTH - 1)] = SYS_LED_PATTERN_OFF
+};
+static struct k_spinlock led_state_lock;
+/* Counting semaphore (no lost wakeup): give before take still counts. */
+static K_SEM_DEFINE(led_wake_sem, 0, 1);
+static uint32_t led_generation = 1;
+static uint32_t led_off_generation;
+/* Reboot requests OFF_FORCE from a thread and resets right after; wait for
+ * the worker's black frame to be applied, bounded like the legacy engine. */
+#define LED_OFF_WAIT_MS 100U
+
+static uint8_t bind_of_semantic(enum led_ch sem)
+{
+	for (uint8_t i = 0; i < LED_CH_COUNT; i++) {
+		if (led_phys_color[i] == (uint8_t)sem) {
+			return i;
+		}
+	}
+	return (uint8_t)sem; /* defensive: identity when the table is corrupt */
+}
+
+/* Pattern -> channel mask (channel semantics: red=fault/power, blue=comm,
+ * green=keep-alive/confirm; full colour = all three). */
+static uint32_t pattern_mask(enum sys_led_pattern p)
+{
+	switch (p) {
+	case SYS_LED_PATTERN_OFF_FORCE:
+	case SYS_LED_PATTERN_OFF:
+	case SYS_LED_PATTERN_ONESHOT_POWEROFF:
+	case SYS_LED_PATTERN_ONESHOT_FULL_COLOR: /* full-colour hit animation (owns all) */
+	case SYS_LED_PATTERN_ERROR_B:
+		return CH_ALL;
+	case SYS_LED_PATTERN_ON:
+	case SYS_LED_PATTERN_SHORT:
+	case SYS_LED_PATTERN_CONNECT_HEARTBEAT:
+	case SYS_LED_PATTERN_IDLE_HEARTBEAT:
+		return CH_B;
+	case SYS_LED_PATTERN_ONESHOT_POWERON:
+	case SYS_LED_PATTERN_LONG:
+	case SYS_LED_PATTERN_ONESHOT_PROGRESS:
+	case SYS_LED_PATTERN_ONESHOT_COMPLETE:
+	case SYS_LED_PATTERN_ACTIVE_PERSIST:
+		return CH_G;
+	default:
+		return CH_ALL;
+	}
+}
+
+/* Oneshot completion self-clean: clears only slots holding this pattern. */
+static void led_oneshot_done(enum sys_led_pattern done)
+{
+	k_spinlock_key_t key = k_spin_lock(&led_state_lock);
+	for (int prio = 0; prio < SYS_LED_PATTERN_DEPTH; prio++) {
+		if (led_patterns[prio] == done) {
+			led_patterns[prio] = SYS_LED_PATTERN_OFF;
+		}
+	}
+	k_spin_unlock(&led_state_lock, key);
+}
+
+/* Value (0..10000 pptt, before brightness) and refresh step for one channel. */
+static uint32_t led_compute(enum led_ch ch, enum sys_led_pattern p, uint32_t *state, uint32_t *step_ms)
+{
+	const uint32_t now = k_uptime_get_32();
+	uint32_t v = 0;
+	uint32_t st = 100;
+
+	switch (p) {
+	case SYS_LED_PATTERN_OFF_FORCE:
+	case SYS_LED_PATTERN_OFF:
+		v = 0;
+		st = 100;
+		break;
+
+	case SYS_LED_PATTERN_ON: /* press feedback (blue is weak at 1k, start at 80%) */
+		v = 8000;
+		st = 200;
+		break;
+
+	case SYS_LED_PATTERN_ACTIVE_PERSIST: /* green keep-alive: 300ms on every 3s */
+		v = (now % 3000U) < 300U ? 10000 : 0;
+		st = 50;
+		break;
+
+	case SYS_LED_PATTERN_CONNECT_HEARTBEAT: { /* blue steady, scaled by online count */
+		uint32_t n = led_tracker_count;
+		if (n < 1U) {
+			n = 1U;
+		}
+		if (n > 10U) {
+			n = 10U;
+		}
+		v = 5000U + 500U * (n - 1U); /* 50% -> 95% of scale */
+		if (v > 10000U) {
+			v = 10000U;
+		}
+		st = 100;
+		break;
+	}
+
+	case SYS_LED_PATTERN_SHORT: /* pairing: 20Hz square, 25ms on / 25ms off */
+		v = ((now / 25U) % 2U) ? 0 : 10000;
+		st = 25;
+		break;
+
+	case SYS_LED_PATTERN_LONG:
+		v = (now % 1000U) < 500U ? 10000 : 0;
+		st = 50;
+		break;
+
+	case SYS_LED_PATTERN_ONESHOT_POWERON: { /* green solid 1.2s (elapsed-time) */
+		if (*state == 0) {
+			*state = now + 1; /* store start+1; 0 keeps the not-started mark */
+		}
+		uint32_t elapsed = (now + 1) - *state;
+		if (elapsed < 1200U) {
+			v = 10000;
+			st = 20;
+		} else {
+			led_oneshot_done(p);
+			v = 0;
+			st = 100;
+		}
+		break;
+	}
+
+	case SYS_LED_PATTERN_ONESHOT_POWEROFF: { /* 100ms black + 200x5ms full-colour fade */
+		uint32_t i = (*state)++;
+		if (i == 0) {
+			v = 0;
+			st = 100;
+		} else if (i <= 200) {
+			v = (201 - i) * 50; /* 10000 -> 0 */
+			st = 5;
+		} else {
+			/* self-clears: on the receiver this only means "shut down all
+			 * trackers" and the receiver stays alive -> back to normal cues */
+			led_oneshot_done(p);
+			v = 0;
+			st = 100;
+		}
+		break;
+	}
+
+	case SYS_LED_PATTERN_ONESHOT_PROGRESS: { /* green triangle 1.2s, peak 7000 */
+		uint32_t i = (*state)++;
+		if (i <= 60) {
+			v = (i <= 30) ? 7000 * i / 30 : 7000 * (60 - i) / 30;
+			st = 20;
+		} else {
+			led_oneshot_done(p);
+			st = 100;
+		}
+		break;
+	}
+
+	case SYS_LED_PATTERN_ONESHOT_COMPLETE: { /* green triangle 1.2s, peak 10000 */
+		uint32_t i = (*state)++;
+		if (i <= 60) {
+			v = (i <= 30) ? 10000 * i / 30 : 10000 * (60 - i) / 30;
+			st = 20;
+		} else {
+			led_oneshot_done(p);
+			st = 100;
+		}
+		break;
+	}
+
+	case SYS_LED_PATTERN_ONESHOT_FULL_COLOR: { /* hit: full-colour 1.2s triangle */
+		uint32_t i = (*state)++;
+		if (i <= 60) {
+			v = (i <= 30) ? 10000 * i / 30 : 10000 * (60 - i) / 30;
+			st = 20;
+		} else {
+			led_oneshot_done(p);
+			st = 100;
+		}
+		break;
+	}
+
+	case SYS_LED_PATTERN_IDLE_HEARTBEAT: { /* blue double beat @10s+@13s on 20s grid */
+		uint32_t phase = now % 20000U;
+		if (phase >= 10000U && phase < 11200U) {
+			v = 5000U * (phase - 10000U) / 1200U;
+			st = 20;
+		} else if (phase >= 11200U && phase < 12400U) {
+			v = 5000U * (12400U - phase) / 1200U;
+			st = 20;
+		} else if (phase >= 13000U && phase < 14200U) {
+			v = 5000U * (phase - 13000U) / 1200U;
+			st = 20;
+		} else if (phase >= 14200U && phase < 15400U) {
+			v = 5000U * (15400U - phase) / 1200U;
+			st = 20;
+		} else {
+			v = 0;
+			st = 50;
+		}
+		break;
+	}
+
+	case SYS_LED_PATTERN_ERROR_B: { /* fault: red deep breathing 600+600 per 5s */
+		if (ch != LED_CH_R) {
+			v = 0;
+			st = 100;
+			break;
+		}
+		uint32_t phase = now % 5000U;
+		if (phase < 600U) {
+			v = 10000U * phase / 600U;
+			st = 20;
+		} else if (phase < 1200U) {
+			v = 10000U * (1200U - phase) / 600U;
+			st = 20;
+		} else {
+			v = 0;
+			st = 50;
+		}
+		break;
+	}
+
+	default:
+		v = 0;
+		st = 100;
+		break;
+	}
+
+	*step_ms = st;
+	return v;
+}
+
+/* Channel's current pattern: scan slots top-down; OFF yields; mask decides. */
+static enum sys_led_pattern resolve_channel(const enum sys_led_pattern *slots, enum led_ch ch)
+{
+	for (int prio = 0; prio < SYS_LED_PATTERN_DEPTH; prio++) {
+		enum sys_led_pattern p = slots[prio];
+		if (p == SYS_LED_PATTERN_OFF) {
+			continue;
+		}
+		if (pattern_mask(p) & (1u << ch)) {
+			return p;
+		}
+	}
+	return SYS_LED_PATTERN_OFF;
+}
+
+/* Value -> PWM duty with brightness multiplier; routed via the binding table. */
+static void led_channels_apply(void)
+{
+	const uint32_t br = led_brightness_pptt;
+	for (int sem = 0; sem < LED_CH_COUNT; sem++) {
+		uint32_t v = chans[sem].last_value * br / 10000U;
+		if (v > 10000U) {
+			v = 10000U;
+		}
+		uint8_t phys = bind_of_semantic((enum led_ch)sem);
+		if (phys >= LED_CH_COUNT) {
+			phys = (uint8_t)sem; /* defensive: identity when table corrupt */
+		}
+		const struct pwm_dt_spec *spec = led_pwms[phys];
+		(void)pwm_set_pulse_dt(spec, spec->period / 10000U * v);
+	}
+}
+
+/* Boot settings validation (pure): 0xFF sentinels -> defaults. */
+static void led_nini_settings_validate(uint8_t saved_bright, const uint8_t saved_bind[LED_CH_COUNT],
+	uint16_t *bright_pptt, uint8_t bind[LED_CH_COUNT])
+{
+	static const uint8_t identity[LED_CH_COUNT] = {LED_CH_R, LED_CH_G, LED_CH_B};
+
+	*bright_pptt = (saved_bright <= 100U) ? (uint16_t)(saved_bright * 100U) : 8000U;
+	bool seen[LED_CH_COUNT] = {false, false, false};
+	bool perm = true;
+	for (int i = 0; i < LED_CH_COUNT; i++) {
+		if (saved_bind[i] >= LED_CH_COUNT || seen[saved_bind[i]]) {
+			perm = false;
+			break;
+		}
+		seen[saved_bind[i]] = true;
+	}
+	memcpy(bind, perm ? saved_bind : identity, LED_CH_COUNT);
+}
+
+static void led_thread(void)
+{
+	/* NVS restore: 0xFF sentinels; sys_read_checked leaves the buffer alone
+	 * on any error (unlike sys_read, which clears it). */
+	uint8_t saved_bright = 0xFF;
+	uint8_t saved_bind[LED_CH_COUNT] = {0xFF, 0xFF, 0xFF};
+	(void)sys_read_checked(LED_BRIGHT_NVS, &saved_bright, sizeof(saved_bright));
+	(void)sys_read_checked(LED_BIND_NVS, saved_bind, sizeof(saved_bind));
+	uint16_t bright_pptt;
+	uint8_t bind[LED_CH_COUNT];
+	led_nini_settings_validate(saved_bright, saved_bind, &bright_pptt, bind);
+	led_brightness_pptt = bright_pptt;
+	memcpy(led_phys_color, bind, LED_CH_COUNT);
+	for (int i = 0; i < LED_CH_COUNT; i++) {
+		if (!device_is_ready(led_pwms[i]->dev)) {
+			LOG_ERR("LED pwm device %d not ready", i);
+		}
+	}
+	led_resume(); /* PWM devices must be ACTIVE before any output */
+
+	while (1) {
+		enum sys_led_pattern slots[SYS_LED_PATTERN_DEPTH];
+		k_spinlock_key_t key = k_spin_lock(&led_state_lock);
+		memcpy(slots, led_patterns, sizeof(slots));
+		uint32_t generation = led_generation;
+		k_spin_unlock(&led_state_lock, key);
+
+		uint32_t min_step = 100;
+		for (int ch = 0; ch < LED_CH_COUNT; ch++) {
+			enum sys_led_pattern p = resolve_channel(slots, (enum led_ch)ch);
+			if (p != chans[ch].pattern) {
+				chans[ch].pattern = p;
+				chans[ch].state = 0; /* phase reset on pattern change */
+			}
+			uint32_t step = 100;
+			uint32_t v = led_compute((enum led_ch)ch, p, &chans[ch].state, &step);
+			chans[ch].last_value = v;
+			if (step < min_step) {
+				min_step = step;
+			}
+		}
+		led_channels_apply();
+
+		const bool on = chans[LED_CH_R].pattern > SYS_LED_PATTERN_OFF ||
+				chans[LED_CH_G].pattern > SYS_LED_PATTERN_OFF ||
+				chans[LED_CH_B].pattern > SYS_LED_PATTERN_OFF;
+		if (!on) {
+			led_suspend();
+			key = k_spin_lock(&led_state_lock);
+			if (generation == led_generation) {
+				led_off_generation = generation; /* black frame applied */
+			}
+			k_spin_unlock(&led_state_lock, key);
+			(void)k_sem_take(&led_wake_sem, K_FOREVER);
+			led_resume(); /* PWM devices must be ACTIVE again after sleep */
+			continue;
+		}
+		k_msleep(min_step);
+	}
+}
+
+void set_led(enum sys_led_pattern led_pattern, int priority)
+{
+	LOG_DBG("set_led: pattern %d, priority %d", led_pattern, priority);
+	if (priority < 0 || priority >= SYS_LED_PATTERN_DEPTH) {
+		return;
+	}
+	k_spinlock_key_t key = k_spin_lock(&led_state_lock);
+	bool from_led_thread = (k_current_get() == led_thread_id);
+	if (from_led_thread && led_pattern == SYS_LED_PATTERN_OFF_FORCE) {
+		/* OFF_FORCE semantics: suppress everything (clear all slots, write slot 0) */
+		for (int prio = 0; prio < SYS_LED_PATTERN_DEPTH; prio++) {
+			led_patterns[prio] = SYS_LED_PATTERN_OFF;
+		}
+		led_patterns[SYS_LED_PRIORITY_HIGHEST] = led_pattern;
+	} else {
+		led_patterns[priority] = led_pattern;
+	}
+	led_generation++;
+	uint32_t generation = led_generation;
+	k_spin_unlock(&led_state_lock, key);
+
+	k_sem_give(&led_wake_sem); /* wake the all-dark sleep (counting, no lost wakeup) */
+	k_wakeup(led_thread_id);   /* cut a render-step sleep short */
+
+	/* Thread requesting forced-off waits (bounded) for the worker's black
+	 * frame, mirroring the legacy engine's reboot contract. Never wait from
+	 * an ISR or from the hardware-owning thread. */
+	if (led_pattern == SYS_LED_PATTERN_OFF_FORCE && !from_led_thread && !k_is_in_isr()) {
+		int64_t deadline = k_uptime_get() + LED_OFF_WAIT_MS;
+		while (true) {
+			key = k_spin_lock(&led_state_lock);
+			bool applied = led_off_generation == generation;
+			bool superseded = led_generation != generation;
+			k_spin_unlock(&led_state_lock, key);
+			if (applied || superseded || k_uptime_get() >= deadline) {
+				break;
+			}
+			k_msleep(1);
+		}
+	}
+}
+
+void led_set_tracker_count(uint8_t count)
+{
+	if (count < 1U) {
+		count = 1U;
+	} else if (count > 10U) {
+		count = 10U;
+	}
+	led_tracker_count = count;
+}
+
+void set_led_brightness(uint8_t percent)
+{
+	if (percent > 100U) {
+		percent = 100U;
+	}
+	led_brightness_pptt = (uint16_t)(percent * 100U); /* 0-100 (0 = all dark) */
+	(void)sys_write_checked(LED_BRIGHT_NVS, &percent, sizeof(percent));
+}
+
+uint8_t get_led_brightness(void)
+{
+	return (uint8_t)(led_brightness_pptt / 100U);
+}
+
+/* Binding: phys_colors[3] = colour (0=R 1=G 2=B) on physical LED1/2/3;
+ * must be a permutation of R/G/B (defensively re-checked here). */
+bool set_led_binding(const uint8_t phys_colors[LED_CH_COUNT])
+{
+	if (!phys_colors) {
+		return false;
+	}
+	bool seen[LED_CH_COUNT] = {false, false, false};
+	for (int i = 0; i < LED_CH_COUNT; i++) {
+		if (phys_colors[i] >= LED_CH_COUNT || seen[phys_colors[i]]) {
+			return false;
+		}
+		seen[phys_colors[i]] = true;
+	}
+	memcpy(led_phys_color, phys_colors, LED_CH_COUNT);
+	(void)sys_write_checked(LED_BIND_NVS, phys_colors, LED_CH_COUNT);
+	return true;
+}
+
+void get_led_binding(uint8_t phys_colors[LED_CH_COUNT])
+{
+	if (!phys_colors) {
+		return;
+	}
+	memcpy(phys_colors, led_phys_color, LED_CH_COUNT);
+}
+
+void reset_led_binding(void)
+{
+	static const uint8_t identity[LED_CH_COUNT] = {LED_CH_R, LED_CH_G, LED_CH_B};
+	(void)set_led_binding(identity);
+}

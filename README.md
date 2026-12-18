@@ -19,8 +19,36 @@ This fork continues development alongside our [tracker firmware](https://github.
 - Optional per-tracker radio and clock-sync diagnostics
 - Explicit subscriptions for tracker calibration, rest, button, and power events
 - [Peer relay](docs/relay.md) for repairing missed tracker reports
+- Three-channel status LED language on nini receiver boards (`CONFIG_NINI_LED_DAILY`)
 
 Use matching tracker, receiver, and host-tool versions for fork-specific features.
+
+## Status LED (nini three-channel boards)
+
+Enabled by `CONFIG_NINI_LED_DAILY=y` (nini receiver board only; other boards keep
+the upstream legacy status LED engine). Green and blue render concurrently:
+
+| State | LED | Shape |
+|---|---|---|
+| Keep-alive (base) | green | 300 ms blip every 3 s |
+| Pairing mode | blue | 20 Hz square (25 ms on / 25 ms off) |
+| >=1 tracker online | blue | steady, brightness scales with online count 1..10 (50%..95%) |
+| Idle (not pairing, none online) | blue | double beat @10s + @13s on a 20 s grid (same shape/phase as the tracker link beat) |
+| New tracker paired | full colour | 1.2 s triangle ramp up/down |
+| Fault (connection error) | red | deep breathing 600 ms up + 600 ms down per 5 s (blue/green suppressed) |
+| Shutdown all trackers (1 click) | full colour | 100 ms black + 1 s fade, then back to normal cues |
+| Exit pairing (2 clicks) / clear pairings (5 s hold) | green | single 1.2 s triangle |
+
+Global brightness caps every output at once (default 80%; persisted in NVS):
+
+| Command | Action |
+|---|---|
+| `ledbright` | show current global brightness |
+| `ledbright 0-100` | set global brightness (0 = all dark), persisted |
+| `ledmap` | show binding: physical LED1/2/3 -> colour |
+| `ledmap LED1 R LED2 G LED3 B` | full assignment (R/G/B each exactly once), persisted |
+| `ledmap LED1 R` | single/pair assignment swaps with the position holding that colour |
+| `ledmap reset` | back to board default LED1=R LED2=G LED3=B |
 
 ## SDK and build environment
 

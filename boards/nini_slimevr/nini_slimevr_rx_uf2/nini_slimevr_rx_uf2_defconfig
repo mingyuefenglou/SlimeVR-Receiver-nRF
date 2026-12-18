@@ -12,6 +12,9 @@ CONFIG_GPIO=y
 # 共享 PWM 外设(pwm0) 以省电。
 CONFIG_PM_DEVICE=y
 
+# nini 三通道 LED 灯语（P2r）：src/system/led_nini.c 整体替换上游 led.c（仅本板开启）。
+CONFIG_NINI_LED_DAILY=y
+
 CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER="NiNi_SlimeVR"
 CONFIG_SLIMEVR_USB_DEVICE_PRODUCT="NiNi_Unicorn & MINGYUE Smol SlimeVR Receiver"
 

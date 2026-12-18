@@ -69,6 +69,12 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(NONE)
 
 file(GLOB_RECURSE app_sources CONFIGURE_DEPENDS src/*.c)
+if(CONFIG_NINI_LED_DAILY)
+  # nini three-channel LED renderer replaces the upstream legacy engine file
+  list(FILTER app_sources EXCLUDE REGEX ".*/system/led\\.c$")
+else()
+  list(FILTER app_sources EXCLUDE REGEX ".*/system/led_nini\\.c$")
+endif()
 if(NOT CONFIG_RELAY)
   list(FILTER app_sources EXCLUDE REGEX ".*/connection/relay_coord\\.c$")
 endif()

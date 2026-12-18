@@ -1,6 +1,9 @@
 #ifndef SLIMENRF_SYSTEM_LED
 #define SLIMENRF_SYSTEM_LED
 
+#include <stdbool.h>
+#include <stdint.h>
+
 /* LED priorities (0 is highest). */
 #define SYS_LED_PRIORITY_HIGHEST 0
 #define SYS_LED_PRIORITY_BOOT 0
@@ -38,6 +41,12 @@ enum sys_led_pattern {
 	SYS_LED_PATTERN_ACTIVE_PERSIST, // 300ms on 9700ms off							// Default | indicates normal operation
 
 	SYS_LED_PATTERN_ERROR_B, // 500ms on 500ms off, 3 times, every 5000ms			// Error
+#if CONFIG_NINI_LED_DAILY
+	/* nini receiver three-channel patterns (led_nini.c only) */
+	SYS_LED_PATTERN_CONNECT_HEARTBEAT, // blue steady, brightness scales with online tracker count
+	SYS_LED_PATTERN_IDLE_HEARTBEAT,    // blue double beat @10s+@13s (20s wall grid)
+	SYS_LED_PATTERN_ONESHOT_FULL_COLOR, // full-colour 1.2s triangle (pair hit)
+#endif
 };
 
 enum sys_led_color {
@@ -48,5 +57,15 @@ enum sys_led_color {
 };
 
 void set_led(enum sys_led_pattern led_pattern, int priority);
+
+#if CONFIG_NINI_LED_DAILY
+/* nini receiver three-channel extensions (led_nini.c). */
+void led_set_tracker_count(uint8_t count); /* online tracker count 1..10 */
+void set_led_brightness(uint8_t percent);  /* 0-100, persisted in NVS */
+uint8_t get_led_brightness(void);
+bool set_led_binding(const uint8_t phys_colors[3]); /* 0=R 1=G 2=B permutation */
+void get_led_binding(uint8_t phys_colors[3]);
+void reset_led_binding(void);
+#endif
 
 #endif

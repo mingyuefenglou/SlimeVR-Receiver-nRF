@@ -20,6 +20,17 @@ config LED_TRI_COLOR
 
 endchoice
 
+config NINI_LED_DAILY
+    bool "nini three-channel LED language"
+    default n
+    help
+        Replace the legacy single-winner status LED engine with the nini
+        three-channel renderer (green keep-alive blip + blue comm domain,
+        full-colour hit flash, red fault breathing, runtime ledbright/ledmap
+        with NVS persistence). Board-specific: enable only on boards with
+        three PWM LEDs (pwm-led0/1/2 = R/G/B). Other boards stay on the
+        upstream legacy engine unchanged.
+
 menu "Status LED default status color"
     depends on LED_RGB_COLOR
 

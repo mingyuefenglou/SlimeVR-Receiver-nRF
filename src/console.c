@@ -349,6 +349,18 @@ static void print_help(void)
 		"\n"
 	);
 
+#if CONFIG_NINI_LED_DAILY
+	printk(
+		"LED (nini three-channel):\n"
+		"  ledbright <0-100>          Global cap percent (0=dark; no arg=show; persisted)\n"
+		"  ledmap                     Show LED binding (physical LED1/2/3 -> colour)\n"
+		"  ledmap LED1 R LED2 G LED3 B  Full assignment (R/G/B each exactly once)\n"
+		"  ledmap LED1 R              Single/pair: swap with the position holding R\n"
+		"  ledmap reset               Back to board default LED1=R LED2=G LED3=B\n"
+		"\n"
+	);
+#endif
+
 	printk(
 		"Button Functions:\n"
 		"  Short press (1x):          Request shutdown of all active trackers\n"
@@ -914,6 +926,91 @@ void console_serial_stop(void)
 	console_drop_queued_lines_locked();
 	k_spin_unlock(&console_input.lock, key);
 }
+#if CONFIG_NINI_LED_DAILY
+/* nini LED binding: physical LED1/2/3 (= dts pwm-led0/1/2) -> colour.
+ * No args: show. 'ledmap LED1 R LED2 G LED3 B': full assignment (must be a
+ * permutation of R/G/B). 'ledmap LED1 R': single/pair = swap semantics.
+ * 'ledmap reset': back to board default LED1=R LED2=G LED3=B. Persisted. */
+static void console_handle_ledmap(size_t argc, char **argv)
+{
+	static const char color_names[3] = {'R', 'G', 'B'};
+
+	if (argc == 1) {
+		uint8_t cur[3];
+		get_led_binding(cur);
+		printk("ledmap: LED1=%c LED2=%c LED3=%c (physical pos -> colour; ledmap [LEDx R|G|B ...], reset)\n",
+		       color_names[cur[0]], color_names[cur[1]], color_names[cur[2]]);
+		return;
+	}
+	if (strcmp(argv[1], "reset") == 0) {
+		reset_led_binding();
+		printk("ledmap: reset to board default LED1=R LED2=G LED3=B (persisted)\n");
+		return;
+	}
+
+	size_t pairs = (argc - 1) / 2;
+	if ((argc - 1) % 2 != 0 || pairs < 1 || pairs > 3) {
+		printk("Error: pairs required: ledmap [LED1 R] [LED2 G] [LED3 B], or ledmap reset\n");
+		return;
+	}
+	int pp[3], cc[3];
+	for (size_t i = 0; i < pairs; i++) {
+		const char *pos = argv[1 + i * 2];
+		const char *col = argv[2 + i * 2];
+		pp[i] = (strcmp(pos, "led1") == 0) ? 0 :
+		        (strcmp(pos, "led2") == 0) ? 1 :
+		        (strcmp(pos, "led3") == 0) ? 2 : -1;
+		cc[i] = (strlen(col) == 1 && col[0] == 'r') ? 0 :
+		        (strlen(col) == 1 && col[0] == 'g') ? 1 :
+		        (strlen(col) == 1 && col[0] == 'b') ? 2 : -1;
+		if (pp[i] < 0 || cc[i] < 0) {
+			printk("Error: cannot parse '%s %s' (positions LED1/LED2/LED3, colours R/G/B)\n", pos, col);
+			return;
+		}
+		for (size_t j = 0; j < i; j++) {
+			if (pp[j] == pp[i]) {
+				printk("Error: LED%d specified twice\n", pp[i] + 1);
+				return;
+			}
+		}
+	}
+
+	uint8_t next[3];
+	get_led_binding(next);
+	if (pairs == 3) {
+		for (size_t i = 0; i < 3; i++) {
+			next[pp[i]] = (uint8_t)cc[i];
+		}
+		if (!set_led_binding(next)) {
+			printk("Error: the three colours must be R/G/B exactly once\n");
+			return;
+		}
+	} else {
+		/* single/pair = swap: named position trades with the position holding
+		 * the requested colour (never produces a duplicate) */
+		for (size_t i = 0; i < pairs; i++) {
+			int p = pp[i];
+			uint8_t want = (uint8_t)cc[i];
+			if (next[p] == want) {
+				continue;
+			}
+			for (int holder = 0; holder < 3; holder++) {
+				if (next[holder] == want) {
+					next[holder] = next[p];
+					next[p] = want;
+					break;
+				}
+			}
+		}
+		if (!set_led_binding(next)) {
+			printk("Error: binding result invalid\n");
+			return;
+		}
+	}
+	printk("ledmap: LED1=%c LED2=%c LED3=%c applied and persisted\n",
+	       color_names[next[0]], color_names[next[1]], color_names[next[2]]);
+}
+#endif
 
 static void console_thread(void)
 {
@@ -938,6 +1035,10 @@ static void console_thread(void)
 	const char command_channelauto[] = "channelauto";
 	const char command_rssi_scan[] = "rssi_scan";
 	const char command_send[] = "send";
+#if CONFIG_NINI_LED_DAILY
+	const char command_ledbright[] = "ledbright";
+	const char command_ledmap[] = "ledmap";
+#endif
 	const char command_help[] = "help";
 
 #if DFU_EXISTS
@@ -1162,6 +1263,23 @@ static void console_thread(void)
 			}
 		} else if (strcmp(argv[0], command_send) == 0) {
 			console_handle_send(arg, arg2, arg3, arg4, arg5);
+#if CONFIG_NINI_LED_DAILY
+		} else if (strcmp(argv[0], command_ledbright) == 0) {
+			if (!arg) {
+				printk("ledbright: %u%% (0-100, global cap; persisted)\n",
+				       get_led_brightness());
+			} else {
+				long v = 0;
+				if (!parse_long_bounded(arg, 0, 100, &v)) {
+					printk("Invalid. Range 0-100\n");
+				} else {
+					set_led_brightness((uint8_t)v);
+					printk("ledbright: %ld%% on\n", v);
+				}
+			}
+		} else if (strcmp(argv[0], command_ledmap) == 0) {
+			console_handle_ledmap(argc, argv);
+#endif
 		}
 #if DFU_EXISTS
 		else if (strcmp(argv[0], command_dfu) == 0) {

@@ -2488,6 +2488,9 @@ K_THREAD_DEFINE(esb_thread_id, 2048, esb_thread, NULL, NULL, NULL, ESB_THREAD_PR
 
 static bool esb_parse_pair(const uint8_t packet[8]);
 static void process_pairing_queue(void);
+#if CONFIG_NINI_LED_DAILY
+static void esb_led_sync(void);
+#endif
 /* Only result/error flags prove execution; legacy request echoes never do. */
 static void remote_wom_receive(uint8_t id, uint8_t flag, const uint8_t data[4], uint8_t counter)
 {
@@ -2819,6 +2822,9 @@ static void esb_stats_thread(void)
 {
 	last_tps_print_time = k_uptime_get();
 	int64_t next_monitor_time = last_tps_print_time + TPS_MONITOR_INTERVAL_MS;
+#if CONFIG_NINI_LED_DAILY
+	uint8_t led_last_count = 0xFF;
+#endif
 
 	while (1) {
 		int64_t until_monitor = next_monitor_time - k_uptime_get();
@@ -2842,6 +2848,19 @@ static void esb_stats_thread(void)
 			continue;
 		}
 		next_monitor_time = (int64_t)now + TPS_MONITOR_INTERVAL_MS;
+
+#if CONFIG_NINI_LED_DAILY
+		/* nini: online count feeds the blue steady brightness; the blue state
+		 * source is re-published unconditionally every <=500ms (self-heal). */
+		{
+			uint8_t led_count = tdma_dynamic_active_count;
+			if (led_count != led_last_count) {
+				led_last_count = led_count;
+				led_set_tracker_count(led_count > 0 ? led_count : 1);
+			}
+		}
+		esb_led_sync();
+#endif
 
 #if defined(CONFIG_RELAY)
 		/* Relay decisions every window, before the layout pass below picks
@@ -5491,6 +5510,25 @@ int esb_pop_pair(void)
 	return 0;
 }
 
+#if CONFIG_NINI_LED_DAILY
+/* nini blue comm-domain single state source (idempotent): fault OFF (red owns
+ * the status slot) / pairing 20Hz / online steady-by-count / idle double beat.
+ * esb_stats_thread re-publishes it every <=500ms, so pairing hit, finish_pair,
+ * fault recovery and clear all self-heal; nothing else writes the blue slot. */
+static void esb_led_sync(void)
+{
+	if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
+		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CONNECTION);
+	} else if (esb_pairing) {
+		set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
+	} else if (tdma_dynamic_active_count > 0) {
+		set_led(SYS_LED_PATTERN_CONNECT_HEARTBEAT, SYS_LED_PRIORITY_CONNECTION);
+	} else {
+		set_led(SYS_LED_PATTERN_IDLE_HEARTBEAT, SYS_LED_PRIORITY_CONNECTION);
+	}
+}
+#endif
+
 /* Pairing requests are processed by the ESB worker; keep retries visible
  * without flooding the console when a tracker keeps searching. */
 static void warn_pairing_storage_full(uint64_t addr, uint8_t count)
@@ -5534,7 +5572,12 @@ static bool esb_parse_pair(const uint8_t packet[8])
 		return false;
 	}
 	if (assigned_id == previous_count) {
+#if CONFIG_NINI_LED_DAILY
+		/* nini: a newly persisted tracker = full-colour 1.2s hit flash */
+		set_led(SYS_LED_PATTERN_ONESHOT_FULL_COLOR, SYS_LED_PRIORITY_HIGHEST);
+#else
 		set_led(SYS_LED_PATTERN_ONESHOT_PROGRESS, SYS_LED_PRIORITY_HIGHEST);
+#endif
 	}
 	return true;
 }
@@ -5555,7 +5598,11 @@ static void stop_pairing_locked(void)
 	bool was_pairing = esb_pairing;
 	reset_pairing_locked();
 	if (was_pairing) {
+#if CONFIG_NINI_LED_DAILY
+		esb_led_sync(); /* leaving pairing: steady-by-count or idle double beat */
+#else
 		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CONNECTION);
+#endif
 		LOG_INF("Pairing mode disabled");
 	}
 }
@@ -5571,7 +5618,11 @@ void esb_start_pairing_with_count(uint8_t target_count)
 	esb_pairing = true;
 	esb_auto_loss_invalidate();
 	irq_unlock(key);
+#if CONFIG_NINI_LED_DAILY
+	esb_led_sync(); /* entering pairing: blue 20Hz */
+#else
 	set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
+#endif
 	k_mutex_unlock(&tracker_store_lock);
 	LOG_INF("Pairing mode enabled, target count: %u", target_count);
 }
@@ -5660,6 +5711,9 @@ int esb_clear(void)
 	irq_unlock(key);
 	tdma_recalculate(true);
 	tracker_events_pairing_cleanup();
+#if CONFIG_NINI_LED_DAILY
+	esb_led_sync(); /* after clear: pairing stopped, no trackers -> idle double beat */
+#endif
 	esb_clearing = false;
 	k_mutex_unlock(&tracker_store_lock);
 	LOG_INF("Pairings cleared and saved");

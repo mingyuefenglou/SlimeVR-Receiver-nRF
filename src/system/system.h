@@ -19,6 +19,10 @@
 #define RF_CHANNEL 259  // NVS key for receiver RF channel
 #define TRACKER_ROSTER 260 // Versioned, atomic tracker roster
 #define RELAY_LAYOUT_SETTINGS 261 // Versioned runtime relay settings
+/* nini LED settings (CONFIG_NINI_LED_DAILY): 262 keeps the old-line meaning
+ * (physical position -> colour binding); 263 is new (old 261 is now relay). */
+#define LED_BIND_NVS 262   // 3 bytes: colour 0=R 1=G 2=B on LED1/2/3 (permutation)
+#define LED_BRIGHT_NVS 263 // 1 byte: global brightness percent 0-100
 
 int sys_write_checked(uint16_t id, const void *data, size_t len);
 void sys_read(uint16_t id, void* data, size_t len);
