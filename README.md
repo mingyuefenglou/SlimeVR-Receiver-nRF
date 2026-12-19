@@ -1,71 +1,121 @@
-# SlimeNRF receiver firmware
+# NiNi SlimeNRF Receiver 固件
 
-Zephyr/NCS firmware for SlimeNRF receivers on Nordic nRF52833 and nRF52840 SoCs.
+> 基于 SlimeNRF 生态的 nRF52833 接收器（dongle/hub）固件 —— ESB 协议、USB HID、三共阴 LED、ESB OTA。
 
-## Project history
+[预编译固件见 Releases](https://github.com/mingyuefenglou/SlimeVR-Receiver-nRF/releases) ｜ 配套 [Tracker 固件](https://github.com/mingyuefenglou/SlimeVR-Tracker-nRF) ｜ [Bootloader](https://github.com/mingyuefenglou/Adafruit_nRF52_Bootloader)
 
-This firmware is originally based on [SlimeVR/SlimeVR-Tracker-nRF-Receiver](https://github.com/SlimeVR/SlimeVR-Tracker-nRF-Receiver). Thanks to the upstream contributors for their work.
+[![build](https://github.com/mingyuefenglou/SlimeVR-Receiver-nRF/actions/workflows/workflow.yml/badge.svg?branch=main)](https://github.com/mingyuefenglou/SlimeVR-Receiver-nRF/actions/workflows/workflow.yml)
+![NCS](https://img.shields.io/badge/NCS-v3.4_LTS-00A9CE)
+![MCU](https://img.shields.io/badge/MCU-nRF52833-333333)
+![license](https://img.shields.io/badge/license-Apache--2.0_/_MIT-lightgrey)
 
-This fork continues development alongside our [tracker firmware](https://github.com/jitingcn/SlimeVR-Tracker-nRF), with changes driven by real players and community needs.
+## 特性
 
-## Major differences from upstream
-
-- Remote tracker commands through the receiver console and USB HID
-- Different TDMA radio scheduling, adaptive rate control, and clock synchronization
-- ESB OTA updates for trackers and receiver self-update support
-- Single-tracker and batch raw sensor collection over USB HID or CDC
-- On-demand repair of missing collection metadata and calibration tables
-- Python tools for data collection, remote commands, and OTA updates
-- Optional per-tracker radio and clock-sync diagnostics
-- Explicit subscriptions for tracker calibration, rest, button, and power events
-- [Peer relay](docs/relay.md) for repairing missed tracker reports
-- Three-channel status LED language on nini receiver boards (`CONFIG_NINI_LED_DAILY`)
-
-Use matching tracker, receiver, and host-tool versions for fork-specific features.
-
-## Status LED (nini three-channel boards)
-
-Enabled by `CONFIG_NINI_LED_DAILY=y` (nini receiver board only; other boards keep
-the upstream legacy status LED engine). Board colour order: red P0.30 (pwm0 ch1),
-green P0.28 (ch0), blue P0.29 (ch2). Green and blue render concurrently:
-
-| State | LED | Shape |
-|---|---|---|
-| Keep-alive (base) | green | 1.2 s ramp up + 1.2 s ramp down every 20 s @0s (same shape and phase as the tracker's green swell; network-phase master) |
-| Pairing mode | blue | 20 Hz square (25 ms on / 25 ms off), never interrupted: the green keep-alive swell yields while pairing |
-| >=1 tracker online (packet evidence within 6 s) | blue | steady, brightness scales with online count 1..10 (50%..95%) |
-| Blue/green hand-over | — | around each green swell blue fades out (18.3–19.5 s), 0.5 s dark, green swells (0–2.4 s), 0.5 s dark, blue fades back (2.9–4.1 s); applies to every blue-only cue (pairing exempt) so the two never mix; full-colour cues are unaffected |
-| SW0 pressed (held) | green | blue goes dark immediately, green flashes 150 ms once per second while held; blue returns on release |
-| Idle (not pairing, none online) | blue | off |
-| New tracker paired | full colour | 1.2 s triangle ramp up/down |
-| Shutdown all trackers (1 click, not pairing) | — | command sent, then once every tracker has been silent for 3 s: full-colour flash; red double blink if some tracker is still talking after 20 s |
-| Fault (connection error) | red | steady (blue/green suppressed) |
-| Exit pairing (1 click while pairing, or 2 clicks) / clear pairings (5 s hold) | green | single 1.2 s triangle |
-
-Global brightness caps every output at once (default 80%; persisted in NVS):
-
-| Command | Action |
+| 模块 | 说明 |
 |---|---|
-| `ledbright` | show current global brightness |
-| `ledbright 0-100` | set global brightness (0 = all dark), persisted |
-| `ledmap` | show binding: physical LED1/2/3 -> colour |
-| `ledmap LED1 R LED2 G LED3 B` | full assignment (R/G/B each exactly once), persisted |
-| `ledmap LED1 R` | single/pair assignment swaps with the position holding that colour |
-| `ledmap reset` | back to board default LED1=R LED2=G LED3=B |
+| **协议** | SlimeVR ESB 接收（多 tracker 汇聚）· 远程命令（校准 / fusion reset / PING）· USB HID · tracker 事件订阅 · TDMA 槽位偏移监测 · ESB OTA（给 tracker 升级 + 自升级） |
+| **LED** | 三通道并行（`CONFIG_NINI_LED_DAILY`）：绿=在岗起伏（与 tracker 同形同相）、蓝=通讯域（配对 / 在线 / 离线灭）、红=异常；全彩确认；`ledbright` / `ledmap` 运行期可调 |
+| **升级** | ESB OTA + UF2 双路；配套 BL 多重加固（断电不卡 BL、误触发自愈）+ 崩溃后 60s 兜底自动回 APP |
+| **工具** | Python 工具链（数据采集、远程命令 `hid_cmd.py`、OTA）· console 调参 |
 
-## SDK and build environment
+fork 专属功能须 tracker / receiver / host 工具**版本配套**使用。
 
-`west.yml` selects [jitingcn/sdk-nrf](https://github.com/jitingcn/sdk-nrf)
-`v3.4-branch`, based on the official NCS `v3.4.0` release.
+## 分支说明
 
-Builds require Zephyr SDK **1.0.1 GNU** (`zephyr/gnu`, GCC 14.3.0) and
-**Python 3.12**. The firmware uses Picolibc; CI runs on Ubuntu 24.04.
+| 分支 | 用途 |
+|---|---|
+| `main` | **主分支**——稳定发布线，上板验证通过的版本；日常刷机和 Releases 都从这里出 |
+| `NiNi_Slime_5883` | **开发分支**——板级定制与功能开发在这里提交，上板验证后合入 `main` |
+| `nini-integrated` | **集成分支**——「上游 jiting 最新 tip + 我方功能」的集成工作线；跟进上游更新时先在这里集成验证。目前与 `main` 同一提交 |
+| `dev` | jitingcn 上游镜像（只读，不在此开发）——比对差异、跟进上游修复 |
+| `master` | 旧线存档（2026-12 集成线合入前的 main，只读） |
 
-The firmware depends on the SDK's ESB extensions and USB fixes; stock NCS
-is not a drop-in replacement. UF2 generation uses `CONFIG_BUILD_OUTPUT_HEX=y`
-to read image addresses from HEX output. The SDK includes the
-[upstream HEX-first UF2 fix](https://github.com/zephyrproject-rtos/zephyr/pull/107944)
-required for mapped partitions.
+开发流程：日常在 `NiNi_Slime_5883` 提交 → 上板验证 → 合入 `main` 发布；上游更新走 `nini-integrated` 集成。
+
+## 项目来源
+
+本固件沿袭并致谢以下项目：
+
+* [SlimeVR/SlimeVR-Tracker-nRF-Receiver](https://github.com/SlimeVR/SlimeVR-Tracker-nRF-Receiver) —— 官方上游
+* [jitingcn/SlimeVR-Tracker-nRF-Receiver](https://github.com/jitingcn/SlimeVR-Tracker-nRF-Receiver) —— 本仓直接基底（dev @ 97f995aa，含远程命令、USB HID、ESB OTA、采集工具链、tracker 事件订阅、peer relay 等大量改进）
+
+配套追踪器固件：[mingyuefenglou/SlimeVR-Tracker-nRF](https://github.com/mingyuefenglou/SlimeVR-Tracker-nRF)（协议特性需配套使用）。
+
+## 主要差异（相对 jiting 上游）
+
+* **板级**：新增板 `nini_slimevr_rx_uf2`（nRF52833、三共阴 LED、AT2401C 前端）；CI 构建矩阵加入本板
+* **三通道灯语**：`CONFIG_NINI_LED_DAILY`（仅本板开启）——`led_nini.c` 整体替换上游 `led.c`，绿/蓝/红各自有仲裁与相位机、并行渲染；其它板不受影响
+* **按键**：单击关机须全部 tracker 确认离线才全彩（20s 超时红双闪）；配对态单击 = 退出配对；按住期间蓝灭 + 绿快闪
+* **console**：`ledbright` / `ledmap`（NVS 持久化）
+
+## SDK 与编译环境
+
+`west.yml` 选定 [jitingcn/sdk-nrf](https://github.com/jitingcn/sdk-nrf) `v3.4-branch`（跟随分支；NCS v3.4 LTS 基）。构建需 **Zephyr SDK 1.0.1 GNU** + **Python 3.12**；CI 在 Ubuntu 24.04。
+
+```bash
+west init -l app
+west update
+export ZEPHYR_SDK_INSTALL_DIR=/opt/zephyr-sdk-1.0.1
+west build -b nini_slimevr_rx_uf2 -d build -s app --sysbuild --pristine -- \
+  -DBOARD_ROOT=$PWD/app
+# 产物：build/app/zephyr/zephyr.uf2 / .hex / .elf
+```
+
+注：v3.4.0 起 `MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT` 由 devicetree 兼容串自动推导（板 dts 已带 `radio-fem-two-ctrl-pins`），无需也不可在配置文件里手工赋值。
+
+## 按键手势（SW0）
+
+单击与连击管日常（关机 / 退出配对 / 进配对搜台），长按阶梯管两条罕用路径——**全清配对 = 按满 5s 松手，DFU = 按满 10s**；另有独立的开机按住路径。
+
+| 手势 | LED 反馈 | 动作 |
+|---|---|---|
+| 单击（非配对态） | 下发关机后等待确认：全部 tracker 静默 ≥3s → 🌈 全彩三角 1.2s；20s 仍有 tracker 在通讯 → 🔴 红双闪 200/200 ×2 | **关机所有在线 tracker** |
+| 单击（配对态） | 🟢 绿三角 1.2s | **退出配对模式**（不下发关机） |
+| 2 连击 | 🟢 绿三角 1.2s | 退出配对模式 |
+| 3 连击 | 🔵 蓝 20Hz 快闪接管 | 进入配对搜台（**不清已存 tracker**——掉线一台只重配这一台） |
+| 4 连击及以上 | — | 无动作（仅日志） |
+| 按住期间（任意时长） | 🔵 蓝立即灭，🟢 绿 150ms 快闪、每秒重复一次；松手蓝自动恢复 | — |
+| 长按 5s~10s · **松手** | 松手 🟢 绿三角（顶格） | **全清配对（NVS）**（清空全部已存 tracker，慎用） |
+| 长按**满 10s** | — | **进 UF2 DFU**（到点即进，无需松手） |
+| 开机时按住 >1s | 🟢 绿 500/500 快闪预告 | — |
+| 开机时按住满 5s | 🟢 绿三角（顶格） | 全清配对（救援路径；1s~5s 内松手 = 按普通开机处理） |
+
+连击触发条件：序列中每次按压均 <5s，**末次松手后 1s** 结算动作。
+
+DFU 三入口：①本表「长按满 10s」②**插电时按住按键**（BL 层兜底：60s 无 USB 写入自动回 APP，误触发可自愈）③console `dfu`。
+
+## LED 状态指示（三通道）
+
+console 命令（重启保持）：
+
+| 命令 | 作用 |
+|---|---|
+| `ledbright` | 查看全局亮度 |
+| `ledbright 0-100` | 全局亮度=**全域最大亮度**（0=全灭，一改全改）。所有灯效输出都受它缩放、任何图案都不会超过它；**默认 80%** |
+| `ledmap` | 查看 LED 绑定：物理位 LED1/2/3 各是什么色 |
+| `ledmap LED1 R LED2 G LED3 B` | 全量指派（三位须为 R/G/B 各一次，重复直接拒绝） |
+| `ledmap LED1 R` | 单点=交换语义：LED1 与当前占 R 的位对调 |
+| `ledmap reset` | 回板默认 LED1=R LED2=G LED3=B |
+
+**LED 绑定（`ledmap`）**：本板默认引脚映射 **红=P0.30（pwm0 通道 1）、绿=P0.28（通道 0）、蓝=P0.29（通道 2）**，共阴 LED、GPIO 经 1kΩ 限流。换用不同色序的灯用 `ledmap` 改路由即可、免重编，重启保持。
+
+**灯语**：绿=供电在岗、蓝=通讯域、红=异常独占。receiver 的在岗绿起伏是整个网络的**相位主钟**——同网 tracker 的工作绿与它同形同相，两端同时起伏 = 链路活着。
+
+| 状态 | 灯 | 表现 |
+|---|---|---|
+| 开机 | 🟢 绿 | 常亮 1.2s |
+| 在岗（一切状态的底） | 🟢 绿 | 起伏 20s：1.2s 升 + 1.2s 降 @0s（峰满刻度）——与 tracker 工作绿同形同相 |
+| 配对模式中（含全新机开机自动搜台） | 🔵 蓝 | **20Hz 快闪**（25ms 亮/25ms 灭），连续不被打断——此时绿在岗起伏让位 |
+| ≥1 台在线（6s 内有数据/PING 证据） | 🔵 蓝 | **常亮**，亮度随在线台数 1→10 渐亮（50%→95%） |
+| 离线（非配对、无在线设备） | 🔵 蓝 | **灭** |
+| 蓝绿交替 | — | 在线态每 20s 让位一次：蓝渐暗（18.3–19.5s）→ 黑 0.5s → 绿起落（0–2.4s）→ 黑 0.5s → 蓝渐亮（2.9–4.1s）——两灯不同时亮、不混色；配对快闪与全彩类不参与 |
+| 按住 SW0 | 🟢 绿 | 蓝/红立即灭，绿 150ms 快闪、按住期间每秒一次；松手蓝恢复 |
+| 配对中每命中一台 | 🌈 全彩 | 三角 1.2s（渐亮渐灭） |
+| 单击关机确认 | 🌈 全彩 / 🔴 红 | 全部 tracker 静默 ≥3s → 全彩三角 1.2s；20s 超时 → 红双闪 200/200 ×2 |
+| 退出配对（配对态单击 / 2 连击） | 🟢 绿 | 三角 1.2s（峰 70%） |
+| 全清配对（5s 松手 / 开机按住 5s） | 🟢 绿 | 三角 1.2s（顶格） |
+| 故障（连接错误位置位） | 🔴 红 | **常亮**（蓝绿强制取消） |
+| 断电 / 重启 | 🌈 全彩 | 渐灭约 1s，自清不粘滞 |
 
 ## Raw collection metadata
 
@@ -178,14 +228,6 @@ cannot rearm a cancelled intention. These reasons do not prove the transition
 completed; rest observations retain their own domain-specific details. A delayed
 `BOOT`/`WAKE` does not erase observations already received in the same session.
 
-## License
-Unless otherwise specified, all code in this repository is dual-licensed under either:
+## 许可
 
-- MIT License ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/license/mit/)
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or https://opensource.org/license/apache-2-0/)
-
-at your option. This means you can select the license you prefer!
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for
-inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual
-licensed as above, without any additional terms or conditions.
+沿袭上游 Apache-2.0 / MIT 双许可，见 `LICENSE-APACHE` / `LICENSE-MIT`。
