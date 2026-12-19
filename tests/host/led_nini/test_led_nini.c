@@ -273,6 +273,28 @@ static void test_shapes(void)
 	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ERROR_B, 600) == 0);
 	assert(value_at(LED_CH_B, SYS_LED_PATTERN_ERROR_B, 600) == 0);
 
+	/* press flash (2026-12-19): SW0 held -> green 150ms on per second, blue/red dark, owns all */
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_PRESS_FLASH, 0) == 10000);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_PRESS_FLASH, 149) == 10000);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_PRESS_FLASH, 150) == 0);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_PRESS_FLASH, 999) == 0);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_PRESS_FLASH, 1000) == 10000);
+	assert(value_at(LED_CH_B, SYS_LED_PATTERN_PRESS_FLASH, 0) == 0);
+	assert(value_at(LED_CH_R, SYS_LED_PATTERN_PRESS_FLASH, 0) == 0);
+	assert(pattern_mask(SYS_LED_PATTERN_PRESS_FLASH) == CH_ALL);
+	{
+		uint32_t st = 0, step = 0;
+		host_now_ms = 100;
+		assert(led_compute(LED_CH_G, SYS_LED_PATTERN_PRESS_FLASH, &st, &step) == 10000 && step == 25);
+		host_now_ms = 500;
+		assert(led_compute(LED_CH_G, SYS_LED_PATTERN_PRESS_FLASH, &st, &step) == 0 && step == 100);
+	}
+	enum sys_led_pattern press_slots[SYS_LED_PATTERN_DEPTH] = {
+		SYS_LED_PATTERN_PRESS_FLASH, SYS_LED_PATTERN_OFF, SYS_LED_PATTERN_OFF, SYS_LED_PATTERN_OFF
+	};
+	assert(resolve_channel(press_slots, LED_CH_B) == SYS_LED_PATTERN_PRESS_FLASH);
+	assert(resolve_channel(press_slots, LED_CH_G) == SYS_LED_PATTERN_PRESS_FLASH);
+
 	/* press feedback / hold */
 	assert(value_at(LED_CH_B, SYS_LED_PATTERN_ON, 0) == 8000);
 	assert(value_at(LED_CH_B, SYS_LED_PATTERN_LONG, 0) == 10000);
@@ -540,15 +562,33 @@ static void test_gate_blue_for_green(void)
 	led_gate_blue_for_green();
 	assert(chans[LED_CH_B].last_value == 5000);
 
-	/* pairing blink and press feedback (blue-only cues) are gated too */
+	/* pairing (SHORT) wins (2026-12-19): blue 20Hz is never gated, the green
+	 * keep-alive swell yields instead; green one-shot triangles are untouched */
+	host_now_ms = 1200; /* inside the green swell / blue-off window */
 	chans[LED_CH_B].pattern = SYS_LED_PATTERN_SHORT;
 	chans[LED_CH_B].last_value = 10000;
+	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ACTIVE_PERSIST;
+	chans[LED_CH_G].last_value = 10000;
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 10000); /* blue keeps blinking */
+	assert(chans[LED_CH_G].last_value == 0);     /* green swell suppressed */
+	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ONESHOT_PROGRESS;
+	chans[LED_CH_G].last_value = 7000;
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 10000 && chans[LED_CH_G].last_value == 7000);
+
+	/* press feedback (blue-only, non-pairing) is still gated */
+	host_reset();
 	host_now_ms = 1200;
+	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ACTIVE_PERSIST;
+	chans[LED_CH_B].pattern = SYS_LED_PATTERN_ON;
+	chans[LED_CH_B].last_value = 8000;
 	led_gate_blue_for_green();
 	assert(chans[LED_CH_B].last_value == 0);
 
 	/* full-colour cue (all channels) is an intentional mix: untouched */
 	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ONESHOT_FULL_COLOR;
+	chans[LED_CH_G].last_value = 10000;
 	chans[LED_CH_B].pattern = SYS_LED_PATTERN_ONESHOT_FULL_COLOR;
 	chans[LED_CH_B].last_value = 10000;
 	led_gate_blue_for_green();

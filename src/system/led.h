@@ -46,6 +46,7 @@ enum sys_led_pattern {
 	SYS_LED_PATTERN_CONNECT_HEARTBEAT, // blue steady, brightness scales with online tracker count
 	SYS_LED_PATTERN_ONESHOT_FULL_COLOR, // full-colour 1.2s triangle (pair hit / all trackers confirmed offline)
 	SYS_LED_PATTERN_ONESHOT_FAIL, // red 200ms on/200ms off x2 (shutdown-all timed out)
+	SYS_LED_PATTERN_PRESS_FLASH, // SW0 held: blue/red dark, green 150ms flash every second
 #endif
 };
 

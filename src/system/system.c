@@ -319,7 +319,9 @@ static void button_thread(void)
 	bool long_press_10s_handled = false;
 #endif
 	int64_t last_blink_time = 0;
-	bool led_state = false;
+#if !CONFIG_NINI_LED_DAILY
+	bool led_state = false; /* legacy 1Hz ON/OFF toggle; nini uses PRESS_FLASH */
+#endif
 	bool clear_feedback = false;
 
 	while (1)
@@ -387,8 +389,15 @@ static void button_thread(void)
 			set_status(SYS_STATUS_BUTTON_PRESSED, pressed_at != 0);
 			/* The release must not replace the clear-pairings one-shot. */
 			if (pressed_at || !clear_feedback) {
+#if CONFIG_NINI_LED_DAILY
+				/* nini (2026-12-19): press = blue off + green quick flash (repeats
+				 * every second while held, see PRESS_FLASH); release = blue back. */
+				set_led(pressed_at ? SYS_LED_PATTERN_PRESS_FLASH : SYS_LED_PATTERN_OFF,
+					SYS_LED_PRIORITY_HIGHEST);
+#else
 				set_led(pressed_at ? SYS_LED_PATTERN_ON : SYS_LED_PATTERN_OFF,
 					SYS_LED_PRIORITY_HIGHEST);
+#endif
 			}
 			clear_feedback = false;
 			if (pressed_at)
@@ -397,7 +406,9 @@ static void button_thread(void)
 				long_press_10s_handled = false;
 #endif
 				last_blink_time = current_time;
+#if !CONFIG_NINI_LED_DAILY
 				led_state = true;
+#endif
 				LOG_INF("Button press started");
 			}
 		}
@@ -410,11 +421,14 @@ static void button_thread(void)
 			// Blink every second to confirm timing
 			if (current_time - last_blink_time >= BUTTON_BLINK_MS)
 			{
+#if !CONFIG_NINI_LED_DAILY
 				led_state = !led_state;
 				if (led_state)
 					set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_HIGHEST);
 				else
 					set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
+#endif
+				/* nini: PRESS_FLASH already flashes green once per second on its own. */
 				last_blink_time = current_time;
 				LOG_INF("Button held for %lld seconds", hold_duration / 1000);
 			}

@@ -32,9 +32,10 @@ green P0.28 (ch0), blue P0.29 (ch2). Green and blue render concurrently:
 | State | LED | Shape |
 |---|---|---|
 | Keep-alive (base) | green | 1.2 s ramp up + 1.2 s ramp down every 20 s @0s (same shape and phase as the tracker's green swell; network-phase master) |
-| Pairing mode | blue | 20 Hz square (25 ms on / 25 ms off) |
+| Pairing mode | blue | 20 Hz square (25 ms on / 25 ms off), never interrupted: the green keep-alive swell yields while pairing |
 | >=1 tracker online (packet evidence within 6 s) | blue | steady, brightness scales with online count 1..10 (50%..95%) |
-| Blue/green hand-over | — | around each green swell blue fades out (18.3–19.5 s), 0.5 s dark, green swells (0–2.4 s), 0.5 s dark, blue fades back (2.9–4.1 s); applies to every blue-only cue so the two never mix; full-colour cues are unaffected |
+| Blue/green hand-over | — | around each green swell blue fades out (18.3–19.5 s), 0.5 s dark, green swells (0–2.4 s), 0.5 s dark, blue fades back (2.9–4.1 s); applies to every blue-only cue (pairing exempt) so the two never mix; full-colour cues are unaffected |
+| SW0 pressed (held) | green | blue goes dark immediately, green flashes 150 ms once per second while held; blue returns on release |
 | Idle (not pairing, none online) | blue | off |
 | New tracker paired | full colour | 1.2 s triangle ramp up/down |
 | Shutdown all trackers (1 click, not pairing) | — | command sent, then once every tracker has been silent for 3 s: full-colour flash; red double blink if some tracker is still talking after 20 s |

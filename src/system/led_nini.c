@@ -16,6 +16,7 @@
  *   all    ONESHOT_FULL_COLOR 1.2s triangle                  new tracker paired (hit) /
  *                                                          all trackers confirmed offline
  *   red    ONESHOT_FAIL     200/200 x 2                      shutdown-all timed out
+ *   green  PRESS_FLASH      150ms flash every second        SW0 held (blue/red dark)
  *   red    ERROR_B          steady 10000                    connection error
  *   green  ONESHOT_PROGRESS 1.2s triangle, peak 7000
  *   green  ONESHOT_COMPLETE 1.2s triangle, peak 10000
@@ -203,6 +204,7 @@ static uint32_t pattern_mask(enum sys_led_pattern p)
 	case SYS_LED_PATTERN_OFF:
 	case SYS_LED_PATTERN_ONESHOT_POWEROFF:
 	case SYS_LED_PATTERN_ONESHOT_FULL_COLOR: /* full-colour hit animation (owns all) */
+	case SYS_LED_PATTERN_PRESS_FLASH: /* button held: owns all three (blue/red dark, green flashes) */
 	case SYS_LED_PATTERN_ERROR_B:
 		return CH_ALL;
 	case SYS_LED_PATTERN_ON:
@@ -378,6 +380,18 @@ static uint32_t led_compute(enum led_ch ch, enum sys_led_pattern p, uint32_t *st
 		break;
 	}
 
+	case SYS_LED_PATTERN_PRESS_FLASH: { /* SW0 held (2026-12-19): blue/red dark, green 150ms flash
+		  * every second — an unambiguous "press seen" cue and hold-timing beat */
+		if (ch == LED_CH_G && (now % 1000U) < 150U) {
+			v = 10000;
+			st = 25;
+		} else {
+			v = 0;
+			st = 100;
+		}
+		break;
+	}
+
 	case SYS_LED_PATTERN_ERROR_B: /* fault: red steady (blue/green forced dark) */
 		v = (ch == LED_CH_R) ? 10000 : 0;
 		st = 100;
@@ -411,9 +425,10 @@ static enum sys_led_pattern resolve_channel(const enum sys_led_pattern *slots, e
 /* Blue/green hand-over on the 20s grid (2026-12-19, replaces v25's value
  * crossfade): blue fades out 18.3-19.5s, dark 19.5-20.0 (0.5s), green swells
  * 0-2.4s, dark 2.4-2.9 (0.5s), blue fades back 2.9-4.1s. Applied only while
- * blue renders a blue-only cue (mask CH_B) and green a green-only cue (CH_G);
- * full-colour cues (pair hit, shutdown confirmation, fade: CH_ALL) are
- * intentional mixes and pass through untouched. */
+ * blue renders a blue-only cue (mask CH_B, pairing SHORT excluded) and green a
+ * green-only cue (CH_G); full-colour cues (pair hit, shutdown confirmation,
+ * fade, press flash: CH_ALL) are intentional and pass through untouched.
+ * Pairing (SHORT) takes priority: the green swell is suppressed instead. */
 #define NINI_GATE_FADE_MS 1200U
 #define NINI_GATE_GAP_MS 500U
 static uint32_t nini_blue_gate(uint32_t phase)
@@ -441,6 +456,15 @@ static uint32_t nini_blue_gate(uint32_t phase)
 
 static void led_gate_blue_for_green(void)
 {
+	/* Pairing wins (2026-12-19): the blue 20Hz search blink must never be
+	 * interrupted, so the green keep-alive swell yields instead (one-shot green
+	 * confirm triangles are not affected). */
+	if (chans[LED_CH_B].pattern == SYS_LED_PATTERN_SHORT) {
+		if (chans[LED_CH_G].pattern == SYS_LED_PATTERN_ACTIVE_PERSIST) {
+			chans[LED_CH_G].last_value = 0;
+		}
+		return;
+	}
 	if (pattern_mask(chans[LED_CH_B].pattern) != CH_B || pattern_mask(chans[LED_CH_G].pattern) != CH_G) {
 		return;
 	}
