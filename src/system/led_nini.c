@@ -5,7 +5,8 @@
  * the build when this option is set). Red/green/blue each get their own
  * arbitration + phase machine, so the green keep-alive and the blue comm
  * domain render concurrently:
- *   green  ACTIVE_PERSIST   300ms blip every 3s              always-on base
+ *   green  ACTIVE_PERSIST   150ms ramp up + 150ms down per 3s  always-on base
+ *                          (same [0,300)ms window as the tracker blip; blue crossfades)
  *   blue   SHORT            20Hz square 25/25                pairing mode
  *   blue   CONNECT_HEARTBEAT steady 5000+500*(n-1)           >=1 tracker online (fresh evidence)
  *   blue   OFF                dark                            not pairing, none online
@@ -249,10 +250,21 @@ static uint32_t led_compute(enum led_ch ch, enum sys_led_pattern p, uint32_t *st
 		st = 200;
 		break;
 
-	case SYS_LED_PATTERN_ACTIVE_PERSIST: /* green keep-alive: 300ms on every 3s */
-		v = (now % 3000U) < 300U ? 10000 : 0;
-		st = 50;
+	case SYS_LED_PATTERN_ACTIVE_PERSIST: { /* green keep-alive: 150ms ramp up + 150ms ramp down per 3s
+		  * (same [0,300)ms window as the tracker's hard blip; blue crossfades under it) */
+		uint32_t phase = now % 3000U;
+		if (phase < 150U) {
+			v = 10000U * phase / 150U;
+			st = 20;
+		} else if (phase < 300U) {
+			v = 10000U * (300U - phase) / 150U;
+			st = 20;
+		} else {
+			v = 0;
+			st = 50;
+		}
 		break;
+	}
 
 	case SYS_LED_PATTERN_CONNECT_HEARTBEAT: { /* blue steady, scaled by online count */
 		uint32_t n = led_tracker_count;
@@ -392,14 +404,15 @@ static enum sys_led_pattern resolve_channel(const enum sys_led_pattern *slots, e
 	return SYS_LED_PATTERN_OFF;
 }
 
-/* Colour-mix guard (2026-12-19): whenever a green-only cue is lit (keep-alive
- * blip, green confirm triangles), blue yields for that frame; blue's own
- * pattern/phase is untouched and resumes once green is dark. Full-colour cues
- * (pair hit, shutdown confirmation, fade: mask CH_ALL) are intentional mixes. */
-static void led_yield_blue_to_green(void)
+/* Colour-mix crossfade (2026-12-19): while a green-only cue is lit (keep-alive
+ * swell, green confirm triangles), blue is dimmed in proportion to green
+ * (blue x (10000 - green) / 10000) so the two swap smoothly instead of hard
+ * cutting; blue's own pattern/phase is untouched. Full-colour cues (pair hit,
+ * shutdown confirmation, fade: mask CH_ALL) are intentional mixes. */
+static void led_crossfade_blue_under_green(void)
 {
 	if (chans[LED_CH_G].last_value != 0 && pattern_mask(chans[LED_CH_G].pattern) == CH_G) {
-		chans[LED_CH_B].last_value = 0;
+		chans[LED_CH_B].last_value = chans[LED_CH_B].last_value * (10000U - chans[LED_CH_G].last_value) / 10000U;
 	}
 }
 
@@ -481,7 +494,7 @@ static void led_thread(void)
 				min_step = step;
 			}
 		}
-		led_yield_blue_to_green();
+		led_crossfade_blue_under_green();
 		led_channels_apply();
 
 		const bool on = chans[LED_CH_R].pattern > SYS_LED_PATTERN_OFF ||
