@@ -232,17 +232,18 @@ static void test_shutdown_confirm(void)
 
 static void test_shapes(void)
 {
-	/* green keep-alive: 150ms ramp up + 150ms ramp down in the [0,300)ms window of each 3s */
+	/* green keep-alive swell: 1.2s ramp up + 1.2s ramp down @0s of the 20s grid */
 	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 0) == 0);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 75) == 5000);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 149) == 10000 * 149 / 150);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 150) == 10000);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 225) == 5000);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 299) == 10000 * 1 / 150);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 300) == 0);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 2999) == 0);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 3000) == 0);
-	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 3000 + 150) == 10000);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 600) == 5000);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 1199) == 10000 * 1199 / 1200);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 1200) == 10000);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 1800) == 5000);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 2399) == 10000 * 1 / 1200);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 2400) == 0);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 12000) == 0);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 19999) == 0);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 20000) == 0);
+	assert(value_at(LED_CH_G, SYS_LED_PATTERN_ACTIVE_PERSIST, 20000 + 1200) == 10000);
 
 	/* pairing: 20Hz square 25/25 */
 	assert(value_at(LED_CH_B, SYS_LED_PATTERN_SHORT, 0) == 10000);
@@ -484,52 +485,81 @@ static void test_slots(void)
 	host_current_thread = &led_dummy_tid;
 }
 
-/* 2026-12-19: blue crossfades under a green-only cue (blue x (10000-green)/10000,
- * no hard cut, no colour mixing); full-colour cues are intentional and unaffected. */
-static void test_crossfade_blue_under_green(void)
+/* 2026-12-19 (v26): blue hands over around the green swell on the 20s grid —
+ * gate(phase): [0,2.9s)=0, [2.9,4.1) ramp up, [4.1,18.3)=1, [18.3,19.5) ramp down,
+ * [19.5,20)=0 (0.5s dark gaps on both sides of the swell). Applied only for
+ * blue-only x green-only cues; full-colour untouched. */
+static void test_gate_blue_for_green(void)
 {
-	/* green at full peak + online steady blue -> blue fully dimmed, green unchanged */
+	/* gate curve itself */
+	assert(nini_blue_gate(0) == 0 && nini_blue_gate(1200) == 0 && nini_blue_gate(2899) == 0);
+	assert(nini_blue_gate(2900) == 0 && nini_blue_gate(3500) == 5000 && nini_blue_gate(4100) == 10000);
+	assert(nini_blue_gate(10000) == 10000 && nini_blue_gate(18299) == 10000);
+	assert(nini_blue_gate(18300) == 10000 && nini_blue_gate(18900) == 5000 && nini_blue_gate(19500) == 0);
+	assert(nini_blue_gate(19999) == 0);
+
+	/* mid-sequence: green swell peak, online steady blue gated fully off */
 	host_reset();
+	host_now_ms = 1200;
 	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ACTIVE_PERSIST;
 	chans[LED_CH_G].last_value = 10000;
 	chans[LED_CH_B].pattern = SYS_LED_PATTERN_CONNECT_HEARTBEAT;
 	chans[LED_CH_B].last_value = 5000;
-	led_crossfade_blue_under_green();
+	led_gate_blue_for_green();
 	assert(chans[LED_CH_B].last_value == 0 && chans[LED_CH_G].last_value == 10000);
 	memset(host_pulse, 0, sizeof(host_pulse));
 	led_channels_apply();
 	assert(host_pulse[1] == 1000000U / 10000U * 8000U); /* green phys (identity bind) */
 	assert(host_pulse[2] == 0);                          /* blue phys dark */
 
-	/* half-way up the green ramp: blue dimmed in proportion (5000 -> 2500) */
-	chans[LED_CH_G].last_value = 5000;
+	/* 0.5s gaps on both sides of the swell: blue still dark */
+	host_now_ms = 2600; /* between green end (2.4s) and blue fade-in (2.9s) */
 	chans[LED_CH_B].last_value = 5000;
-	led_crossfade_blue_under_green();
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 0);
+	host_now_ms = 19700; /* after blue fade-out (19.5s), before 20s wrap */
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 0);
+
+	/* fade-in half-way (3.5s) and fade-out half-way (18.9s): 5000 -> 2500 */
+	host_now_ms = 3500;
+	chans[LED_CH_B].last_value = 5000;
+	led_gate_blue_for_green();
 	assert(chans[LED_CH_B].last_value == 2500);
 	memset(host_pulse, 0, sizeof(host_pulse));
 	led_channels_apply();
-	assert(host_pulse[1] == 1000000U / 10000U * 4000U); /* 5000 x 80% */
 	assert(host_pulse[2] == 1000000U / 10000U * 2000U); /* 2500 x 80% */
-
-	/* green dark (between swells) -> blue untouched */
-	chans[LED_CH_G].last_value = 0;
+	host_now_ms = 18900;
 	chans[LED_CH_B].last_value = 5000;
-	led_crossfade_blue_under_green();
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 2500);
+
+	/* steady window (10s): blue untouched */
+	host_now_ms = 10000;
+	chans[LED_CH_B].last_value = 5000;
+	led_gate_blue_for_green();
 	assert(chans[LED_CH_B].last_value == 5000);
 
-	/* green confirm triangle also dims blue in proportion (7000 -> 30% left) */
-	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ONESHOT_COMPLETE;
-	chans[LED_CH_G].last_value = 7000;
-	chans[LED_CH_B].last_value = 5000;
-	led_crossfade_blue_under_green();
-	assert(chans[LED_CH_B].last_value == 1500);
+	/* pairing blink and press feedback (blue-only cues) are gated too */
+	chans[LED_CH_B].pattern = SYS_LED_PATTERN_SHORT;
+	chans[LED_CH_B].last_value = 10000;
+	host_now_ms = 1200;
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 0);
 
 	/* full-colour cue (all channels) is an intentional mix: untouched */
 	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ONESHOT_FULL_COLOR;
 	chans[LED_CH_B].pattern = SYS_LED_PATTERN_ONESHOT_FULL_COLOR;
 	chans[LED_CH_B].last_value = 10000;
-	led_crossfade_blue_under_green();
-	assert(chans[LED_CH_B].last_value == 10000 && chans[LED_CH_G].last_value == 7000);
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 10000 && chans[LED_CH_G].last_value == 10000);
+
+	/* green channel idle (OFF, mask CH_ALL) leaves blue alone */
+	chans[LED_CH_G].pattern = SYS_LED_PATTERN_OFF;
+	chans[LED_CH_B].pattern = SYS_LED_PATTERN_CONNECT_HEARTBEAT;
+	chans[LED_CH_B].last_value = 5000;
+	led_gate_blue_for_green();
+	assert(chans[LED_CH_B].last_value == 5000);
 }
 
 static void test_settings_validate(void)
@@ -558,8 +588,8 @@ int main(void)
 	test_oneshots();
 	test_brightness_and_binding();
 	test_slots();
-	test_crossfade_blue_under_green();
+	test_gate_blue_for_green();
 	test_settings_validate();
-	puts("nini receiver LED renderer: state/shutdown-confirm/shapes/oneshots/brightness/binding/slots/blue-green-crossfade/validate passed");
+	puts("nini receiver LED renderer: state/shutdown-confirm/shapes/oneshots/brightness/binding/slots/blue-green-handover/validate passed");
 	return 0;
 }

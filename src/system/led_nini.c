@@ -5,8 +5,11 @@
  * the build when this option is set). Red/green/blue each get their own
  * arbitration + phase machine, so the green keep-alive and the blue comm
  * domain render concurrently:
- *   green  ACTIVE_PERSIST   150ms ramp up + 150ms down per 3s  always-on base
- *                          (same [0,300)ms window as the tracker blip; blue crossfades)
+ *   green  ACTIVE_PERSIST   1.2s ramp up + 1.2s down @0s of 20s always-on base
+ *                          (same shape/phase as the tracker's green swell)
+ *   blue   (all blue cues) hands over around the green swell: fade out
+ *                          18.3-19.5s, dark 0.5s, [green 0-2.4s], dark 0.5s,
+ *                          fade back 2.9-4.1s (led_gate_blue_for_green)
  *   blue   SHORT            20Hz square 25/25                pairing mode
  *   blue   CONNECT_HEARTBEAT steady 5000+500*(n-1)           >=1 tracker online (fresh evidence)
  *   blue   OFF                dark                            not pairing, none online
@@ -22,8 +25,8 @@
  * Output = value * led_brightness_pptt / 10000 (default 80%), routed through
  * the physical-position -> semantic-colour binding, both NVS persisted.
  * Shapes follow the old NiNi_Slime_5883 receiver table; 2026-12-19 user ruling:
- * offline = blue off (no idle cue), red steady fault, green keep-alive blip is
- * the network-phase master the trackers' green blip synchronises to.
+ * offline = blue off (no idle cue), red steady fault, green keep-alive swell is
+ * the network-phase master the trackers' green swell synchronises to.
  */
 
 #include "globals.h"
@@ -250,14 +253,15 @@ static uint32_t led_compute(enum led_ch ch, enum sys_led_pattern p, uint32_t *st
 		st = 200;
 		break;
 
-	case SYS_LED_PATTERN_ACTIVE_PERSIST: { /* green keep-alive: 150ms ramp up + 150ms ramp down per 3s
-		  * (same [0,300)ms window as the tracker's hard blip; blue crossfades under it) */
-		uint32_t phase = now % 3000U;
-		if (phase < 150U) {
-			v = 10000U * phase / 150U;
+	case SYS_LED_PATTERN_ACTIVE_PERSIST: { /* green keep-alive swell on the 20s grid @0s:
+		  * 1.2s linear up + 1.2s linear down (same shape/phase as the tracker's green);
+		  * blue hands over around it via led_gate_blue_for_green() */
+		uint32_t phase = now % 20000U;
+		if (phase < 1200U) {
+			v = 10000U * phase / 1200U;
 			st = 20;
-		} else if (phase < 300U) {
-			v = 10000U * (300U - phase) / 150U;
+		} else if (phase < 2400U) {
+			v = 10000U * (2400U - phase) / 1200U;
 			st = 20;
 		} else {
 			v = 0;
@@ -404,15 +408,45 @@ static enum sys_led_pattern resolve_channel(const enum sys_led_pattern *slots, e
 	return SYS_LED_PATTERN_OFF;
 }
 
-/* Colour-mix crossfade (2026-12-19): while a green-only cue is lit (keep-alive
- * swell, green confirm triangles), blue is dimmed in proportion to green
- * (blue x (10000 - green) / 10000) so the two swap smoothly instead of hard
- * cutting; blue's own pattern/phase is untouched. Full-colour cues (pair hit,
- * shutdown confirmation, fade: mask CH_ALL) are intentional mixes. */
-static void led_crossfade_blue_under_green(void)
+/* Blue/green hand-over on the 20s grid (2026-12-19, replaces v25's value
+ * crossfade): blue fades out 18.3-19.5s, dark 19.5-20.0 (0.5s), green swells
+ * 0-2.4s, dark 2.4-2.9 (0.5s), blue fades back 2.9-4.1s. Applied only while
+ * blue renders a blue-only cue (mask CH_B) and green a green-only cue (CH_G);
+ * full-colour cues (pair hit, shutdown confirmation, fade: CH_ALL) are
+ * intentional mixes and pass through untouched. */
+#define NINI_GATE_FADE_MS 1200U
+#define NINI_GATE_GAP_MS 500U
+static uint32_t nini_blue_gate(uint32_t phase)
 {
-	if (chans[LED_CH_G].last_value != 0 && pattern_mask(chans[LED_CH_G].pattern) == CH_G) {
-		chans[LED_CH_B].last_value = chans[LED_CH_B].last_value * (10000U - chans[LED_CH_G].last_value) / 10000U;
+	uint32_t green_end = 2U * NINI_GATE_FADE_MS;          /* 2400 */
+	uint32_t blue_in_start = green_end + NINI_GATE_GAP_MS; /* 2900 */
+	uint32_t blue_in_end = blue_in_start + NINI_GATE_FADE_MS; /* 4100 */
+	uint32_t blue_out_end = 20000U - NINI_GATE_GAP_MS;  /* 19500 */
+	uint32_t blue_out_start = blue_out_end - NINI_GATE_FADE_MS; /* 18300 */
+
+	if (phase < blue_in_start) {
+		return 0;
+	}
+	if (phase < blue_in_end) {
+		return 10000U * (phase - blue_in_start) / NINI_GATE_FADE_MS;
+	}
+	if (phase < blue_out_start) {
+		return 10000U;
+	}
+	if (phase < blue_out_end) {
+		return 10000U * (blue_out_end - phase) / NINI_GATE_FADE_MS;
+	}
+	return 0;
+}
+
+static void led_gate_blue_for_green(void)
+{
+	if (pattern_mask(chans[LED_CH_B].pattern) != CH_B || pattern_mask(chans[LED_CH_G].pattern) != CH_G) {
+		return;
+	}
+	uint32_t gate = nini_blue_gate(k_uptime_get_32() % 20000U);
+	if (gate < 10000U) {
+		chans[LED_CH_B].last_value = chans[LED_CH_B].last_value * gate / 10000U;
 	}
 }
 
@@ -494,7 +528,7 @@ static void led_thread(void)
 				min_step = step;
 			}
 		}
-		led_crossfade_blue_under_green();
+		led_gate_blue_for_green();
 		led_channels_apply();
 
 		const bool on = chans[LED_CH_R].pattern > SYS_LED_PATTERN_OFF ||
