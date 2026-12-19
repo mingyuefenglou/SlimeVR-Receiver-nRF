@@ -31,7 +31,7 @@ green P0.28 (ch0), blue P0.29 (ch2). Green and blue render concurrently:
 
 | State | LED | Shape |
 |---|---|---|
-| Keep-alive (base) | green | 300 ms blip every 3 s (network-phase master: paired trackers' green blips flash in step with it) |
+| Keep-alive (base) | green | 300 ms blip every 3 s (network-phase master: paired trackers' green blips flash in step with it); while a green-only cue is lit, blue yields for that frame (no colour mixing) |
 | Pairing mode | blue | 20 Hz square (25 ms on / 25 ms off) |
 | >=1 tracker online (packet evidence within 6 s) | blue | steady, brightness scales with online count 1..10 (50%..95%) |
 | Idle (not pairing, none online) | blue | off |

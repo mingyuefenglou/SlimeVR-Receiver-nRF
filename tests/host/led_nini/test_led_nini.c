@@ -479,6 +479,46 @@ static void test_slots(void)
 	host_current_thread = &led_dummy_tid;
 }
 
+/* 2026-12-19: blue yields while a green-only cue is lit (no colour mixing);
+ * full-colour cues are intentional and unaffected. */
+static void test_yield_blue_to_green(void)
+{
+	/* keep-alive blip lit + online steady blue -> blue dark, green unchanged */
+	host_reset();
+	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ACTIVE_PERSIST;
+	chans[LED_CH_G].last_value = 10000;
+	chans[LED_CH_B].pattern = SYS_LED_PATTERN_CONNECT_HEARTBEAT;
+	chans[LED_CH_B].last_value = 5000;
+	led_yield_blue_to_green();
+	assert(chans[LED_CH_B].last_value == 0 && chans[LED_CH_G].last_value == 10000);
+	memset(host_pulse, 0, sizeof(host_pulse));
+	led_channels_apply();
+	assert(host_pulse[1] == 1000000U / 10000U * 8000U); /* green phys (identity bind) */
+	assert(host_pulse[2] == 0);                          /* blue phys dark */
+
+	/* green dark (blip off segment) -> blue untouched */
+	chans[LED_CH_G].last_value = 0;
+	chans[LED_CH_B].last_value = 5000;
+	led_yield_blue_to_green();
+	assert(chans[LED_CH_B].last_value == 5000);
+	memset(host_pulse, 0, sizeof(host_pulse));
+	led_channels_apply();
+	assert(host_pulse[2] == 1000000U / 10000U * 4000U); /* 5000 x 80% */
+
+	/* green confirm triangle also yields blue */
+	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ONESHOT_COMPLETE;
+	chans[LED_CH_G].last_value = 7000;
+	led_yield_blue_to_green();
+	assert(chans[LED_CH_B].last_value == 0);
+
+	/* full-colour cue (all channels) is an intentional mix: no yield */
+	chans[LED_CH_G].pattern = SYS_LED_PATTERN_ONESHOT_FULL_COLOR;
+	chans[LED_CH_B].pattern = SYS_LED_PATTERN_ONESHOT_FULL_COLOR;
+	chans[LED_CH_B].last_value = 10000;
+	led_yield_blue_to_green();
+	assert(chans[LED_CH_B].last_value == 10000 && chans[LED_CH_G].last_value == 7000);
+}
+
 static void test_settings_validate(void)
 {
 	uint16_t bright;
@@ -505,7 +545,8 @@ int main(void)
 	test_oneshots();
 	test_brightness_and_binding();
 	test_slots();
+	test_yield_blue_to_green();
 	test_settings_validate();
-	puts("nini receiver LED renderer: state/shapes/oneshots/brightness/binding/slots/validate passed");
+	puts("nini receiver LED renderer: state/shutdown-confirm/shapes/oneshots/brightness/binding/slots/blue-yield/validate passed");
 	return 0;
 }

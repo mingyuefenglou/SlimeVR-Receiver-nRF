@@ -392,6 +392,17 @@ static enum sys_led_pattern resolve_channel(const enum sys_led_pattern *slots, e
 	return SYS_LED_PATTERN_OFF;
 }
 
+/* Colour-mix guard (2026-12-19): whenever a green-only cue is lit (keep-alive
+ * blip, green confirm triangles), blue yields for that frame; blue's own
+ * pattern/phase is untouched and resumes once green is dark. Full-colour cues
+ * (pair hit, shutdown confirmation, fade: mask CH_ALL) are intentional mixes. */
+static void led_yield_blue_to_green(void)
+{
+	if (chans[LED_CH_G].last_value != 0 && pattern_mask(chans[LED_CH_G].pattern) == CH_G) {
+		chans[LED_CH_B].last_value = 0;
+	}
+}
+
 /* Value -> PWM duty with brightness multiplier; routed via the binding table. */
 static void led_channels_apply(void)
 {
@@ -470,6 +481,7 @@ static void led_thread(void)
 				min_step = step;
 			}
 		}
+		led_yield_blue_to_green();
 		led_channels_apply();
 
 		const bool on = chans[LED_CH_R].pattern > SYS_LED_PATTERN_OFF ||
