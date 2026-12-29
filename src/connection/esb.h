@@ -315,6 +315,43 @@ int esb_radio_quiesce(void);
 int esb_home_beacon_send(const uint8_t frame[16]);
 bool esb_pairing_is_active(void);
 int esb_auto_channel_request(uint8_t channel, uint8_t expected_home, uint32_t generation);
+#if CONFIG_NINI_CHANNELAUTO
+#include "nini_channel.h"
+struct esb_nini_migration_request {
+	uint32_t generation;
+	uint32_t roster_revision;
+	uint32_t required_mask;
+	enum nini_channel_kind kind;
+	enum nini_channel_origin origin;
+	enum nini_channel_command command;
+	uint8_t encoded_target;
+	uint8_t expected_home;
+	uint8_t resolved_target;
+};
+struct esb_nini_migration_result {
+	uint32_t generation;
+	uint32_t roster_revision;
+	uint32_t required_mask;
+	uint32_t reset_epoch;
+	enum nini_channel_kind kind;
+	uint8_t expected_home;
+	uint8_t resolved_target;
+	uint8_t actual_home;
+	uint8_t layout_epoch;
+	int commit_errno;
+	int64_t committed_at_ms;
+	bool radio_fault;
+};
+typedef void (*esb_nini_migration_result_cb_t)(const struct esb_nini_migration_result *result);
+void esb_set_nini_migration_result_cb(esb_nini_migration_result_cb_t cb);
+int esb_nini_channel_request(const struct esb_nini_migration_request *request);
+/* Request cancellation in the ESB owner thread. Returns false if the matching
+ * pending transaction has already committed or never existed. */
+bool esb_nini_channel_cancel(uint32_t generation);
+uint32_t esb_nini_roster_revision(void);
+/* OTA/raw/pairing/relay/radio-fault have priority over migration recovery. */
+bool esb_nini_migration_business_active(void);
+#endif
 uint8_t esb_get_receiver_channel(void);         // Get current receiver RF channel (returns 0xFF if default)
 
 static inline void esb_request_all_shutdown(void)

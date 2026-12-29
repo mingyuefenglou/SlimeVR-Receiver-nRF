@@ -63,6 +63,27 @@ config LED_DEFAULT_COLOR_B
 
 endmenu
 
+config NINI_CHANNELAUTO
+    bool "nini tagged channel migration engine"
+    default n
+    select ENTROPY_GENERATOR
+    help
+        Build the NiNi receiver migration transaction engine: fixed
+        announcement, actual commit result, original-roster recovery,
+        bounded rollback and cancellation. The automatic decision policy
+        is a separate option; this engine alone does not enable automatic
+        avoidance at boot. Other boards keep the upstream implementation.
+
+config NINI_CHANNELAUTO_POLICY
+    bool "nini automatic channel policy"
+    default n
+    depends on NINI_CHANNELAUTO
+    help
+        Enable the NiNi automatic loss-triggered decision and selection
+        policy on top of the migration engine. H1b0 builds leave this
+        disabled; H1b1 enables it together with the boot-default-open
+        requirement after board validation.
+
 config RADIO_TX_POWER
     int "Radio output power (dBm)"
     default 30

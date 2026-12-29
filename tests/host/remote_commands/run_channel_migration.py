@@ -82,11 +82,18 @@ functions = [
 ]
 start = source.index("/* Sticky on an unsafe teardown")
 end = source.index("bool esb_channel_is_busy", start)
-production = (source[start:end] + "\nstatic int channel_change_begin(uint8_t, uint8_t, bool, uint8_t, uint32_t);\n"
+production = (extract.block(source, source.index("struct channel_change_spec {")) + ";\n"
+              + source[start:end] + "\nstatic int channel_change_start(const struct channel_change_spec *);\n"
+              "static int channel_change_begin(uint8_t, uint8_t, bool, uint8_t, uint32_t);\n"
               "static uint16_t relay_test_capacity_tps(void);\n")
 production = '\n'.join(re.findall(
     r'^static (?:atomic_t|int64_t) (?:radio_operation_busy|channel_change_pending|channel_change_timeout);',
     source, re.M)) + '\n' + production
+production += '\n'.join(re.findall(
+    r'^static (?:bool|uint32_t|uint8_t|int64_t) (?:channel_change_nini|channel_change_required_mask|'
+    r'channel_change_roster_revision|channel_change_nini_origin|channel_change_nini_kind|'
+    r'channel_change_resolved_target|channel_change_cancel_generation|channel_change_committed_at_ms|'
+    r'tracker_roster_revision)\b[^;]*;', source, re.M)) + '\n'
 production += '\n'.join(re.findall(
     r'^static uint32_t decision_\w+[^;]*;', source, re.MULTILINE)) + '\n'
 production += extract.function(header, "esb_rf_channel_encode")
@@ -132,6 +139,7 @@ production += "\n" + relay_section(source, stats=False)
 production += "\n" + publication_function("esb_radio_collection_begin")
 production += "\n" + publication_function("esb_start_collection")
 production += "\n" + publication_function("relay_test_capacity_tps")
+production += "\n" + publication_function("channel_change_start")
 production += "\n" + publication_function("channel_change_begin")
 production += "\n" + relay_query_helpers(source)
 production += "\n" + "\n".join(extract.function(source, name) for name in

@@ -1187,6 +1187,7 @@ def main() -> int:
         elif args.cmd == "dfu":
             st, pl = client.command(RCV_HID_OP_DFU, bytes([1 if args.ota else 0]))
         elif args.cmd == "tracker-channel":
+            # APPLIED means receiver RF/RX/NVS commit; recovery is a separate status.
             st, pl = client.command(
                 RCV_HID_OP_TRACKER_CH_ALL, bytes([args.channel]), wait_completion=True
             )

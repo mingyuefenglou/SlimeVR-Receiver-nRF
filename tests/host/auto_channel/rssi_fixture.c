@@ -21,7 +21,7 @@ static struct {
 static uint32_t tick;
 static unsigned visits[101], sample_count, ends, reanchors, releases, starts;
 static bool owner, fail_ready, fail_rssi, fail_disable, fail_restore, packet_end;
-static bool fail_one_visit, fail_all_visits, preempt;
+static bool fail_one_visit, fail_all_visits, preempt, late_address;
 static uint8_t physical_sample, home;
 static char text[16384];
 static size_t text_len;
@@ -61,7 +61,7 @@ static void k_busy_wait(unsigned us) {
   if(!bad && hw.STATE==3) { hw.EVENTS_RSSIEND=1; hw.RSSISAMPLE=physical_sample; sample_count++; }
   if(preempt) tick+=1000;
  }
- if(hw.TASKS_DISABLE) { hw.TASKS_DISABLE=0; if(!fail_disable) { hw.STATE=0; hw.EVENTS_DISABLED=1; } }
+ if(hw.TASKS_DISABLE) { hw.TASKS_DISABLE=0; if(late_address) hw.EVENTS_ADDRESS=1; if(!fail_disable) { hw.STATE=0; hw.EVENTS_DISABLED=1; } }
 }
 static void k_msleep(unsigned ms) { tick+=ms*1000; }
 static void k_yield(void) {}
@@ -80,7 +80,7 @@ static void reset(void) {
  memset(&hw,0,sizeof(hw)); memset(visits,0,sizeof(visits)); memset(text,0,sizeof(text));
  tick=sample_count=ends=reanchors=releases=starts=0; text_len=0;
  owner=fail_ready=fail_rssi=fail_disable=fail_restore=packet_end=fail_one_visit=fail_all_visits=false; physical_sample=96;
- preempt=false; home=18;
+ preempt=false; home=18; late_address=false;
  hw.PCNF1=72;
 }
 static int boundary_cases(void) {
@@ -133,6 +133,7 @@ int main(void) {
  }
  rtc_epoch_us=0;
  reset(); physical_sample=0; assert(rssi_scan_measure_bounded(18,&sample)==0 && sample.peak==0);
+ reset(); late_address=true; sample.peak=123; assert(rssi_scan_measure_bounded(18,&sample)==-EAGAIN && sample.peak==123);
  reset(); fail_rssi=true; sample.peak=123; assert(rssi_scan_measure_bounded(18,&sample)==-ETIMEDOUT && sample.peak==123);
  reset(); preempt=true; assert(rssi_scan_measure_bounded(18,&sample)==-ETIMEDOUT);
  reset(); preempt=true; fail_rssi=true; assert(rssi_scan_measure_bounded(18,&sample)==-ETIMEDOUT);

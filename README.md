@@ -47,6 +47,8 @@ fork 专属功能须 tracker / receiver / host 工具**版本配套**使用。
 * **三通道灯语**：`CONFIG_NINI_LED_DAILY`（仅本板开启）——`led_nini.c` 整体替换上游 `led.c`，绿/蓝/红各自有仲裁与相位机、并行渲染；其它板不受影响
 * **按键**：单击关机须全部 tracker 确认离线才全彩（20s 超时红双闪）；配对态单击 = 退出配对；按住期间蓝灭 + 绿快闪
 * **console**：`ledbright` / `ledmap`（NVS 持久化）
+* **换信道迁移（H1b0，开发线）**：自研 `nini_channel` 迁移事务引擎，固定 3 秒通告、真实 commit、原 roster 恢复、10 秒超时回滚与 off/cancel；`channelauto test/status/off`，`send all channel` 同路径。自动判决与开机默认开启留 H1b1；旧 SET/CLEAR 空口格式不变
+* **FEM**：AT2401C 由 MPSL Simple GPIO 驱动管理（CTX P0.17 / CRX P0.15，settle 2µs）；正常 ESB 收发与 `channel_apply` 不手工操作 PA/LNA，只有完全退出 ESB 的 raw RSSI 扫描使用专用 prepare/release
 
 ## SDK 与编译环境
 

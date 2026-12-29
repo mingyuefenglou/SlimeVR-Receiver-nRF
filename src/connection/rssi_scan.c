@@ -207,6 +207,10 @@ disable:
 	int fem_err = rssi_scan_fem_release();
 	if (fem_err) err = fem_err;
 	if (NRF_RADIO->STATE != RADIO_STATE_STATE_Disabled) return -EIO;
+	/* A packet can address-match after the final pre-disable check but before
+	 * DISABLED. Re-check once more; otherwise its energy would be accepted
+	 * without packet identity. */
+	if (!err && NRF_RADIO->EVENTS_ADDRESS) err = -EAGAIN;
 	NRF_RADIO->SHORTS = shorts;
 	NRF_RADIO->RXADDRESSES = addresses;
 	if (!err) *out = result;

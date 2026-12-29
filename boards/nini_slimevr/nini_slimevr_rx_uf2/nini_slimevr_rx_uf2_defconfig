@@ -31,6 +31,10 @@ CONFIG_MPSL_FEM_SIMPLE_GPIO=y
 # 射频发射功率（含 FEM 增益）
 CONFIG_RADIO_TX_POWER=30
 
+# H1b0：自研迁移事务引擎；自动判决策略暂不开启，上游策略编译屏蔽。
+CONFIG_NINI_CHANNELAUTO=y
+# CONFIG_RADIO_AUTO_CHANNEL is not set
+
 # generate for adafruit uf2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y
 CONFIG_BUILD_OUTPUT_UF2_FAMILY_ID="0x621e937a"

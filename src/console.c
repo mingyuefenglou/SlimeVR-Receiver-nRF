@@ -37,6 +37,9 @@
 #include <zephyr/sys/util.h>
 #include "connection/esb.h"
 #include "connection/auto_channel.h"
+#if CONFIG_NINI_CHANNELAUTO
+#include "connection/nini_channel_esb.h"
+#endif
 #include "console_send.h"
 #include "data_collect.h"
 #include "esb_ota.h"
@@ -126,6 +129,7 @@ static void print_meow(void)
 	printk("%s%s%s\n", meows[meow], meow_punctuations[punctuation], meow_suffixes[suffix]);
 }
 
+#if !CONFIG_NINI_CHANNELAUTO
 static void print_channelauto_exclusions(uint64_t excluded)
 {
 	bool any = false;
@@ -228,6 +232,27 @@ static void print_channelauto_status(void)
 	}
 	printk("  Moves use local loss and energy evidence, not identity-based turn-taking.\n");
 }
+#else
+static void print_channelauto_status(void)
+{
+	struct nini_channel_status status = nini_channel_esb_status();
+	printk("NINI channel migration: H1b0 migration-only (automatic policy not built)\n");
+	printk("  state=%s result=%s generation=%u kind=%u origin=%u\n",
+	       nini_channel_state_name(status.state), nini_channel_result_name(status.result),
+	       (unsigned)status.active.generation, (unsigned)status.active.kind,
+	       (unsigned)status.active.origin);
+	printk("  expected=%u target=%u encoded=%u required=0x%04x recovered=0x%04x missing=0x%04x\n",
+	       (unsigned)status.active.expected_home, (unsigned)status.active.resolved_target,
+	       (unsigned)status.active.encoded_target, (unsigned)status.active.required_mask,
+	       (unsigned)status.recovered_mask,
+	       (unsigned)(status.active.required_mask & ~status.recovered_mask));
+	printk("  announce=%lld ms commit=%lld ms recover=%lld ms postcheck=%u/10\n",
+	       (long long)status.announced_at_ms, (long long)status.committed_at_ms,
+	       (long long)status.recovered_at_ms, status.postcheck_count);
+	printk("  cancel=%s latched=%s\n", status.cancel_requested ? "yes" : "no",
+	       status.latched_auto ? "yes" : "no");
+}
+#endif
 
 static void print_help(void)
 {
@@ -1226,6 +1251,49 @@ static void console_thread(void)
 		} else if (strcmp(argv[0], command_resetstats) == 0) {
 			rcv_cmd_resetstats();
 		} else if (strcmp(argv[0], command_channelauto) == 0) {
+#if CONFIG_NINI_CHANNELAUTO
+			if (!arg || strcmp(arg, "status") == 0) {
+				print_channelauto_status();
+			} else if (strcmp(arg, "on") == 0) {
+				if (arg2) {
+					printk("Usage: channelauto on\n");
+				} else {
+					printk("channelauto on: automatic policy is not built in H1b0 (ENOTSUP)\n");
+				}
+			} else if (strcmp(arg, "off") == 0) {
+				if (arg2) {
+					printk("Usage: channelauto off\n");
+				} else {
+					nini_channel_esb_off();
+					printk("Off: cancel pending migration or mark committed migration unverified\n");
+				}
+			} else if (strcmp(arg, "test") == 0) {
+				if (arg2 && strcmp(arg2, "clearchannel") == 0) {
+					int err = nini_channel_esb_test(0, true);
+					printk("channelauto test clearchannel: %s\n",
+					       err ? "busy/unavailable" : "started");
+				} else {
+					long channel = -1;
+					if (arg2 && !parse_long_bounded(arg2, 0, 100, &channel)) {
+						printk("Usage: channelauto test [<0-100>|clearchannel]\n");
+					} else {
+						if (channel < 0) {
+							uint8_t home = esb_rf_channel_resolve(
+								esb_rf_channel_decode(esb_get_receiver_channel()));
+							channel = home >= 88 ? 0 : home + 2;
+							if ((channel & 1) || channel > 100) {
+								channel = 0;
+							}
+						}
+						int err = nini_channel_esb_test((uint8_t)channel, false);
+						printk("channelauto test %ld: %s\n", channel,
+						       err ? "busy/unavailable" : "started");
+					}
+				}
+			} else {
+				printk("Usage: channelauto <status|test [<0-100>|clearchannel]|off|on>\n");
+			}
+#else
 			if (arg2 || (arg && strcmp(arg, "on") != 0 &&
 				     strcmp(arg, "off") != 0 && strcmp(arg, "status") != 0)) {
 				printk("Usage: channelauto <on|off|status>\n");
@@ -1235,6 +1303,7 @@ static void console_thread(void)
 				}
 				print_channelauto_status();
 			}
+#endif
 		} else if (strcmp(argv[0], command_rssi_scan) == 0) {
 			/* Use the same radio-operation busy gate as HID. */
 			uint8_t st = rcv_cmd_rssi_scan();

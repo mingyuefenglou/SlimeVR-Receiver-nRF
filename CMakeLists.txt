@@ -78,6 +78,13 @@ endif()
 if(NOT CONFIG_RELAY)
   list(FILTER app_sources EXCLUDE REGEX ".*/connection/relay_coord\\.c$")
 endif()
+if(NOT CONFIG_NINI_CHANNELAUTO)
+  list(FILTER app_sources EXCLUDE REGEX ".*/connection/nini_channel.*\\.c$")
+endif()
+if(NOT CONFIG_RADIO_AUTO_CHANNEL)
+  # NINI replaces the upstream policy/worker; low-level RSSI and loss evidence stay.
+  list(FILTER app_sources EXCLUDE REGEX ".*/connection/auto_channel_policy\\.c$")
+endif()
 # Data collection: choose HID or CDC implementation, or exclude both
 if(CONFIG_DATA_COLLECT)
   if(CONFIG_DATA_COLLECT_HID)

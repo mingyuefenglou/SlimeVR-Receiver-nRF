@@ -50,6 +50,9 @@
 #include "esb_ota.h"
 #include "receiver_ota.h"
 #include "connection/auto_channel.h"
+#if CONFIG_NINI_CHANNELAUTO
+#include "nini_channel_esb.h"
+#endif
 #include "tracker_events.h"
 #include "tracker_event_protocol.h"
 #include "connection/tracker_roster.h"
@@ -1645,6 +1648,18 @@ static uint8_t pending_channel;
 static uint8_t channel_command;
 static uint32_t channel_target_mask;
 static bool channel_change_automatic;
+static bool channel_change_nini;
+static uint32_t channel_change_required_mask;
+static uint32_t channel_change_roster_revision;
+static uint8_t channel_change_nini_origin;
+static uint8_t channel_change_nini_kind;
+static uint8_t channel_change_resolved_target;
+static uint32_t channel_change_cancel_generation;
+static int64_t channel_change_committed_at_ms;
+static uint32_t tracker_roster_revision;
+#if CONFIG_NINI_CHANNELAUTO
+static esb_nini_migration_result_cb_t nini_migration_result_cb;
+#endif
 static uint32_t channel_change_generation;
 static uint8_t channel_change_old_home;
 static esb_channel_change_done_cb_t channel_change_done_cb;
@@ -5413,6 +5428,7 @@ static int tracker_add_pair_locked(uint64_t addr)
 	stored_tracker_addr[assigned_id] = addr;
 	__asm__ volatile("" ::: "memory"); // compiler barrier
 	stored_trackers = assigned_id + 1;
+	tracker_roster_revision++;
 	irq_unlock(key);
 	tracker_events_pairing_cleanup();
 	LOG_INF("Added device on id %d with address %012llX", assigned_id, addr);
@@ -5424,6 +5440,11 @@ int esb_add_pair(uint64_t addr, bool checksum)
 	if (!tracker_roster_address_valid(addr)) {
 		return -EINVAL;
 	}
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		return -EBUSY;
+	}
+#endif
 
 	k_mutex_lock(&tracker_store_lock, K_FOREVER);
 	uint8_t previous_count = stored_trackers;
@@ -5459,6 +5480,11 @@ int esb_add_pair(uint64_t addr, bool checksum)
 
 int esb_pop_pair(void)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		return -EBUSY;
+	}
+#endif
 	k_mutex_lock(&tracker_store_lock, K_FOREVER);
 	if (!tracker_store_ready) {
 		k_mutex_unlock(&tracker_store_lock);
@@ -5492,6 +5518,7 @@ int esb_pop_pair(void)
 	stored_trackers = removed_id;
 	stored_tracker_addr[removed_id] = 0;
 	tracker_slot_reset(removed_id);
+	tracker_roster_revision++;
 	irq_unlock(key);
 	tdma_recalculate(true);
 	tracker_events_pairing_cleanup();
@@ -5642,6 +5669,12 @@ static void stop_pairing_locked(void)
 
 void esb_start_pairing_with_count(uint8_t target_count)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		LOG_WRN("Pairing deferred during NINI channel migration");
+		return;
+	}
+#endif
 	k_mutex_lock(&tracker_store_lock, K_FOREVER);
 	reset_pairing_locked();
 	pairing_start_time = k_uptime_get();
@@ -5710,6 +5743,11 @@ void esb_finish_pair(void)
 
 int esb_clear(void)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		return -EBUSY;
+	}
+#endif
 	k_mutex_lock(&tracker_store_lock, K_FOREVER);
 	uint64_t addresses[MAX_TRACKERS] = {0};
 	int err = tracker_roster_save(0, addresses);
@@ -5739,6 +5777,7 @@ int esb_clear(void)
 	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
 		tracker_slot_reset(i);
 	}
+	tracker_roster_revision++;
 	atomic_set(&tdma_shadow_desired_changed_at_ms, 0);
 	tracker_store_ready = true;
 	irq_unlock(key);
@@ -6877,8 +6916,21 @@ static int channel_apply(uint8_t encoded)
 	return 0;
 }
 
-static int channel_change_begin(uint8_t encoded, uint8_t command, bool manual,
-			       uint8_t expected_home, uint32_t generation)
+struct channel_change_spec {
+	uint8_t encoded;
+	uint8_t command;
+	uint8_t expected_home;
+	uint8_t resolved_target;
+	bool manual;
+	bool nini;
+	uint32_t generation;
+	uint32_t required_mask;
+	uint32_t roster_revision;
+	uint8_t origin;
+	uint8_t kind;
+};
+
+static int channel_change_start(const struct channel_change_spec *spec)
 {
 	int err = esb_radio_operation_begin();
 	if (err) {
@@ -6903,42 +6955,207 @@ static int channel_change_begin(uint8_t encoded, uint8_t command, bool manual,
 	}
 #endif
 	uint8_t home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
-	if (!manual && (!auto_channel_decision_valid(generation) ||
-			home != expected_home || esb_pairing)) {
+	if (spec->nini) {
+		if (spec->roster_revision != tracker_roster_revision
+		    || (spec->required_mask & ~mask) || home != spec->expected_home || esb_pairing) {
+			irq_unlock(key);
+			k_mutex_unlock(&tracker_store_lock);
+			esb_radio_operation_end();
+			return -EBUSY;
+		}
+	} else if (!spec->manual && (!auto_channel_decision_valid(spec->generation)
+					  || home != spec->expected_home || esb_pairing)) {
 		irq_unlock(key);
 		k_mutex_unlock(&tracker_store_lock);
 		esb_radio_operation_end();
 		return -EBUSY;
 	}
-	pending_channel = encoded;
-	channel_command = command;
+	pending_channel = spec->encoded;
+	channel_command = spec->command;
 	channel_target_mask = mask;
-	channel_change_automatic = !manual;
-	channel_change_generation = generation;
+	channel_change_automatic = !spec->manual;
+	channel_change_nini = spec->nini;
+	channel_change_required_mask = spec->nini ? spec->required_mask : mask;
+	channel_change_roster_revision = tracker_roster_revision;
+	channel_change_nini_origin = spec->origin;
+	channel_change_nini_kind = spec->kind;
+	channel_change_resolved_target = spec->resolved_target;
+	channel_change_generation = spec->generation;
 	channel_change_old_home = home;
+	channel_change_cancel_generation = 0;
 	channel_change_timeout = k_uptime_get() + CHANNEL_CHANGE_ANNOUNCE_MS;
 	esb_auto_loss_invalidate();
 	atomic_set(&channel_change_pending, 1);
 	irq_unlock(key);
 	k_mutex_unlock(&tracker_store_lock);
-	if (manual) {
+	if (spec->manual && !spec->nini) {
 		auto_channel_set_enabled(false);
 	}
 	return 0;
 }
 
+__attribute__((unused))
+static int channel_change_begin(uint8_t encoded, uint8_t command, bool manual,
+				uint8_t expected_home, uint32_t generation)
+{
+	const struct channel_change_spec spec = {
+		.encoded = encoded,
+		.command = command,
+		.expected_home = expected_home,
+		.manual = manual,
+		.generation = generation,
+		.required_mask = UINT32_MAX,
+	};
+	return channel_change_start(&spec);
+}
+
+#if CONFIG_NINI_CHANNELAUTO
+static void nini_deliver_result(int err, bool cancelled)
+{
+	if (!nini_migration_result_cb) {
+		return;
+	}
+	uint8_t actual = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
+	struct esb_nini_migration_result result = {
+		.generation = channel_change_generation,
+		.roster_revision = channel_change_roster_revision,
+		.required_mask = channel_change_required_mask,
+		.reset_epoch = auto_loss_reset_epoch,
+		.kind = (enum nini_channel_kind)channel_change_nini_kind,
+		.expected_home = channel_change_old_home,
+		.resolved_target = channel_change_resolved_target,
+		.actual_home = actual,
+		.layout_epoch = tdma_config_epoch,
+		.commit_errno = cancelled ? -ECANCELED : err,
+		.committed_at_ms = channel_change_committed_at_ms,
+		.radio_fault = !cancelled && err && esb_radio_fault,
+	};
+	nini_migration_result_cb(&result);
+}
+
+void esb_set_nini_migration_result_cb(esb_nini_migration_result_cb_t cb)
+{
+	unsigned int key = irq_lock();
+	nini_migration_result_cb = cb;
+	irq_unlock(key);
+}
+
+uint32_t esb_nini_roster_revision(void)
+{
+	return tracker_roster_revision;
+}
+
+bool esb_nini_migration_business_active(void)
+{
+	if (esb_ota_relay_is_active() || receiver_ota_is_active()
+	    || data_collect_is_active() || data_collect_batch_is_active()
+	    || esb_pairing || esb_radio_fault) {
+		return true;
+	}
+#if defined(CONFIG_RELAY)
+	return relay_profile
+	       || (tdma_staged.valid && (tdma_staged.p.profile || tdma_staged.native_followup))
+	       || k_uptime_get() < tdma_staged.native_guard_until_ms;
+#else
+	return false;
+#endif
+}
+
+int esb_nini_channel_request(const struct esb_nini_migration_request *request)
+{
+	if (!request || !request->generation || (request->required_mask >> 16)
+	    || request->resolved_target > 100 || request->expected_home > 100) {
+		return -EINVAL;
+	}
+	struct esb_auto_loss_snapshot snapshot;
+	esb_get_auto_loss_snapshot(&snapshot);
+	if (!snapshot.eligible || snapshot.cap_pending
+	    || snapshot.home != request->expected_home
+	    || request->roster_revision != tracker_roster_revision) {
+		return -EBUSY;
+	}
+	if (request->origin == NINI_CHANNEL_AUTO
+	    && __builtin_popcount(request->required_mask) > 10) {
+		return -EBUSY;
+	}
+	const struct channel_change_spec spec = {
+		.encoded = request->encoded_target,
+		.command = request->command == NINI_CHANNEL_CLEAR
+			? ESB_PONG_FLAG_CLEAR_CHANNEL : ESB_PONG_FLAG_SET_CHANNEL,
+		.expected_home = request->expected_home,
+		.resolved_target = request->resolved_target,
+		.manual = true,
+		.nini = true,
+		.generation = request->generation,
+		.required_mask = request->required_mask,
+		.roster_revision = request->roster_revision,
+		.origin = request->origin,
+		.kind = request->kind,
+	};
+	return channel_change_start(&spec);
+}
+
+bool esb_nini_channel_cancel(uint32_t generation)
+{
+	if (!generation) {
+		return false;
+	}
+	unsigned int key = irq_lock();
+	bool pending = atomic_get(&channel_change_pending)
+		       && generation == channel_change_generation;
+	if (pending) {
+		channel_change_cancel_generation = generation;
+	}
+	irq_unlock(key);
+	return pending;
+}
+#endif
+
 /* Called only by the ESB thread. Never shorten the announcement on echoes:
  * an old echo contains no transaction ID and cannot confirm a new move. */
 static void channel_change_poll(void)
 {
-	if (!atomic_get(&channel_change_pending) || k_uptime_get() < channel_change_timeout) {
+	if (!atomic_get(&channel_change_pending)) {
+		return;
+	}
+	bool cancel = false;
+#if CONFIG_NINI_CHANNELAUTO
+	unsigned int key = irq_lock();
+	cancel = channel_change_cancel_generation == channel_change_generation
+		  || tracker_roster_revision != channel_change_roster_revision;
+	if (cancel) {
+		atomic_set(&channel_change_pending, 0);
+		channel_target_mask = 0;
+		channel_change_committed_at_ms = 0;
+	}
+	irq_unlock(key);
+	if (cancel) {
+		LOG_WRN("NINI channel migration cancelled before apply (roster/off)");
+		nini_deliver_result(-ECANCELED, true);
+		if (channel_change_done_cb) {
+			channel_change_done_cb(false);
+		}
+		esb_radio_operation_end();
+#if defined(CONFIG_RELAY)
+		k_sem_give(&tdma_membership_wake);
+#endif
+		return;
+	}
+#endif
+	if (k_uptime_get() < channel_change_timeout) {
 		return;
 	}
 	atomic_set(&channel_change_pending, 0);
 	int err = channel_apply(pending_channel);
+	channel_change_committed_at_ms = err ? 0 : k_uptime_get();
 	if (err) {
 		LOG_ERR("Receiver channel migration failed: %d", err);
 	}
+#if CONFIG_NINI_CHANNELAUTO
+	if (channel_change_nini) {
+		nini_deliver_result(err, false);
+	} else
+#endif
 	if (channel_change_automatic) {
 		uint8_t home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
 		auto_channel_migration_complete(channel_change_generation,
@@ -6961,21 +7178,36 @@ int esb_set_all_trackers_channel(uint8_t channel)
 	if (channel > 100) {
 		return -EINVAL;
 	}
+#if CONFIG_NINI_CHANNELAUTO
+	return nini_channel_esb_manual(channel, false);
+#else
 	return channel_change_begin(esb_rf_channel_encode(channel), ESB_PONG_FLAG_SET_CHANNEL, true, 0, 0);
+#endif
 }
 
 int esb_clear_all_trackers_channel(void)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	return nini_channel_esb_manual(0, true);
+#else
 	return channel_change_begin(ESB_RF_CHANNEL_DEFAULT, ESB_PONG_FLAG_CLEAR_CHANNEL, true, 0, 0);
+#endif
 }
 
 int esb_auto_channel_request(uint8_t channel, uint8_t expected_home, uint32_t generation)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	ARG_UNUSED(channel);
+	ARG_UNUSED(expected_home);
+	ARG_UNUSED(generation);
+	return -ENOTSUP;
+#else
 	if (channel > 88 || (channel & 1)) {
 		return -EINVAL;
 	}
 	return channel_change_begin(esb_rf_channel_encode(channel), ESB_PONG_FLAG_SET_CHANNEL,
 				    false, expected_home, generation);
+#endif
 }
 
 int esb_set_receiver_channel(uint8_t channel)
@@ -6983,6 +7215,11 @@ int esb_set_receiver_channel(uint8_t channel)
 	if (channel > 100) {
 		return -EINVAL;
 	}
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		return -EBUSY;
+	}
+#endif
 	int err = esb_radio_operation_begin();
 	if (err) {
 		return err;
@@ -6995,6 +7232,11 @@ int esb_set_receiver_channel(uint8_t channel)
 
 int esb_clear_receiver_channel(void)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		return -EBUSY;
+	}
+#endif
 	int err = esb_radio_operation_begin();
 	if (err) {
 		return err;
@@ -7090,7 +7332,11 @@ static void esb_thread(void)
 		esb_start_pairing();
 	}
 	atomic_set(&radio_startup_state, ESB_RADIO_READY);
+#if CONFIG_NINI_CHANNELAUTO
+	nini_channel_esb_init(receiver_device_addr);
+#else
 	auto_channel_init(receiver_device_addr);
+#endif
 
 	while (1) {
 		/* Retry transient storage failures on the existing maintenance loop,

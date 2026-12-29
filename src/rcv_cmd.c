@@ -852,6 +852,8 @@ static void arm_ch_hid_completion(uint8_t seq, uint8_t opcode)
 
 static void on_tracker_channel_done(bool success)
 {
+	/* APPLIED only: receiver RF/RX/NVS commit completed. Tracker recovery
+	 * is reported separately by the NINI migration status, not by this ACK. */
 	k_mutex_lock(&channel_completion_lock, K_FOREVER);
 	if (atomic_cas(&ch_hid_pending, 1, 0) && async_ack_fn) {
 		uint8_t ack[RCV_HID_CMD_LEN];
