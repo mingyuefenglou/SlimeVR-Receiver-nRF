@@ -6,6 +6,9 @@
 
 #include "build_defines.h"
 #include "connection/esb.h"
+#if CONFIG_NINI_CHANNELAUTO
+#include "connection/nini_channel_esb.h"
+#endif
 #include "connection/rssi_scan.h"
 #include "data_collect.h"
 #include "esb_ota.h"
@@ -167,6 +170,11 @@ uint8_t rcv_cmd_channel_clear(void)
 
 uint8_t rcv_cmd_rssi_scan(void)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		return RCV_HID_ST_EBUSY;
+	}
+#endif
 	if (esb_channel_is_busy()) {
 		return RCV_HID_ST_EBUSY;
 	}

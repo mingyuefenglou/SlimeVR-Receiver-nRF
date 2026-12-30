@@ -235,22 +235,46 @@ static void print_channelauto_status(void)
 #else
 static void print_channelauto_status(void)
 {
-	struct nini_channel_status status = nini_channel_esb_status();
+	struct nini_channel_status st = nini_channel_esb_status();
 	printk("NINI channel migration: H1b0 migration-only (automatic policy not built)\n");
-	printk("  state=%s result=%s generation=%u kind=%u origin=%u\n",
-	       nini_channel_state_name(status.state), nini_channel_result_name(status.result),
-	       (unsigned)status.active.generation, (unsigned)status.active.kind,
-	       (unsigned)status.active.origin);
-	printk("  expected=%u target=%u encoded=%u required=0x%04x recovered=0x%04x missing=0x%04x\n",
-	       (unsigned)status.active.expected_home, (unsigned)status.active.resolved_target,
-	       (unsigned)status.active.encoded_target, (unsigned)status.active.required_mask,
-	       (unsigned)status.recovered_mask,
-	       (unsigned)(status.active.required_mask & ~status.recovered_mask));
-	printk("  announce=%lld ms commit=%lld ms recover=%lld ms postcheck=%u/10\n",
-	       (long long)status.announced_at_ms, (long long)status.committed_at_ms,
-	       (long long)status.recovered_at_ms, status.postcheck_count);
-	printk("  cancel=%s latched=%s\n", status.cancel_requested ? "yes" : "no",
-	       status.latched_auto ? "yes" : "no");
+	printk("NINI status: state=%s result=%s root=%s cancel_origin=%s\n",
+	       nini_channel_state_name(st.state), nini_channel_result_name(st.result),
+	       nini_channel_result_name(st.root_result),
+	       nini_channel_cancel_origin_name(
+		       (enum nini_channel_cancel_origin)st.cancel_origin));
+	printk(" now=%lld age_state=%lld announce_age=%lld commit_age=%lld ms\n",
+	       (long long)st.now_ms,
+	       (long long)(st.state_since_ms ? st.now_ms - st.state_since_ms : -1),
+	       (long long)(st.announced_at_ms ? st.now_ms - st.announced_at_ms : -1),
+	       (long long)(st.committed_at_ms ? st.now_ms - st.committed_at_ms : -1));
+	printk(" home=%u stored=0x%02x hw_rf=%u obs=%u rfault_hw=%u startup=%u\n",
+	       (unsigned)st.diag.home, (unsigned)st.stored_rf, (unsigned)st.hw_rf,
+	       (unsigned)st.last_observed_home, (unsigned)st.diag.radio_fault,
+	       (unsigned)st.diag.startup_state);
+	printk(" gen=%u kind=%u origin=%u req_old=%u req_target=%u req_enc=0x%02x old_stored=0x%02x reg=%u\n",
+	       (unsigned)st.active.generation, (unsigned)st.active.kind,
+	       (unsigned)st.active.origin, (unsigned)st.active.expected_home,
+	       (unsigned)st.active.resolved_target, (unsigned)st.active.encoded_target,
+	       (unsigned)st.active.old_stored, st.esb_registered ? 1u : 0u);
+	printk(" masks req=%04x rec=%04x ready=%04x active=%04x desired=%04x pj=%04x pl=%04x\n",
+	       (unsigned)st.active.required_mask, (unsigned)st.recovered_mask,
+	       (unsigned)st.diag.ready_mask, (unsigned)st.diag.active_mask,
+	       (unsigned)st.diag.desired_mask, (unsigned)st.diag.pending_join_mask,
+	       (unsigned)st.diag.pending_leave_mask);
+	printk(" cap_pend=%u cap=%u/%u eligible=%u reset_ep=%u(c %u) layout_ep=%u(c %u) roster=%u(c %u)\n",
+	       (unsigned)st.diag.cap_pending, (unsigned)st.diag.cap_level,
+	       (unsigned)st.diag.published_cap_level, (unsigned)st.diag.eligible,
+	       (unsigned)st.diag.reset_epoch, (unsigned)st.commit_reset_epoch,
+	       (unsigned)st.diag.layout_epoch, (unsigned)st.commit_layout_epoch,
+	       (unsigned)st.diag.roster_revision, (unsigned)st.commit_roster_revision);
+	printk(" pc=%u/10 inv_ms=%lld rb_try=%u rb_err=%d begin_err=%d c_err=%d cancel_req=%u\n",
+	       st.postcheck_count, (long long)st.postcheck_invalid_ms,
+	       (unsigned)st.rollback_attempts, st.last_rollback_err, st.last_begin_err,
+	       st.last_commit_errno, st.cancel_requested ? 1u : 0u);
+	if (st.last_begin_err != 0) {
+		nini_channel_esb_print_reject("last-begin", st.last_begin_err,
+					      &st.last_begin_reject);
+	}
 }
 #endif
 
@@ -300,11 +324,16 @@ static void print_help(void)
 
 	printk(
 		"RF Channel (Local Receiver):\n"
-		"  channel <0-100>            Set receiver RF channel only\n"
+		"  channel <0-100>            Set receiver RF channel ONLY (no tracker migration)\n"
 		"    Example: channel 25       Set receiver to channel 25\n"
-		"  clearchannel               Clear receiver RF channel (use default)\n"
-		"  channelauto <on|off|status> Runtime automatic channel avoidance (off after every reboot)\n"
-		"    Manual channel changes disable avoidance; use channelauto on to enable explicitly\n"
+		"  clearchannel               Clear receiver RF channel ONLY (use default)\n"
+		"  Fleet channel migration (3s announce + recovery verify + rollback):\n"
+		"    send all channel <n>     Migrate receiver and all active trackers to channel n\n"
+		"    send all clearchannel    Migrate all back to default channel\n"
+		"  channelauto status         Show NINI migration state/result/reject/hw snapshot\n"
+		"  channelauto test [<0-100>|clearchannel]  Run one migration transaction\n"
+		"  channelauto off            Cancel pre-apply migration or clear software RADIO_FAULT\n"
+		"  channelauto on             Not built in this build (ENOTSUP)\n"
 		"\n"
 	);
 
@@ -1258,36 +1287,48 @@ static void console_thread(void)
 				if (arg2) {
 					printk("Usage: channelauto on\n");
 				} else {
-					printk("channelauto on: automatic policy is not built in H1b0 (ENOTSUP)\n");
+					printk("channelauto on: automatic policy is not built in this build (ENOTSUP)\n");
 				}
 			} else if (strcmp(arg, "off") == 0) {
 				if (arg2) {
 					printk("Usage: channelauto off\n");
 				} else {
 					nini_channel_esb_off();
-					printk("Off: cancel pending migration or mark committed migration unverified\n");
+					printk("Off: pre-apply cancel or mark committed unverified (or clear software RADIO_FAULT); see channelauto status\n");
 				}
 			} else if (strcmp(arg, "test") == 0) {
 				if (arg2 && strcmp(arg2, "clearchannel") == 0) {
 					int err = nini_channel_esb_test(0, true);
-					printk("channelauto test clearchannel: %s\n",
-					       err ? "busy/unavailable" : "started");
+					if (err) {
+						printk("channelauto test clearchannel: rejected err=%d (see NINI reject above)\n",
+						       err);
+					} else {
+						printk("channelauto test clearchannel: started (target=%u announce 3s; see NINI result/status)\n",
+						       CONFIG_RADIO_RF_CHANNEL);
+					}
 				} else {
 					long channel = -1;
 					if (arg2 && !parse_long_bounded(arg2, 0, 100, &channel)) {
 						printk("Usage: channelauto test [<0-100>|clearchannel]\n");
 					} else {
 						if (channel < 0) {
+							/* esb_get_receiver_channel() 已 decode：只需 resolve
+							 * 0xFF -> 默认信道；ch0(0) 直接算 2，避免二次 decode。 */
 							uint8_t home = esb_rf_channel_resolve(
-								esb_rf_channel_decode(esb_get_receiver_channel()));
+								esb_get_receiver_channel());
 							channel = home >= 88 ? 0 : home + 2;
 							if ((channel & 1) || channel > 100) {
 								channel = 0;
 							}
 						}
 						int err = nini_channel_esb_test((uint8_t)channel, false);
-						printk("channelauto test %ld: %s\n", channel,
-						       err ? "busy/unavailable" : "started");
+						if (err) {
+							printk("channelauto test %ld: rejected err=%d (see NINI reject above)\n",
+							       channel, err);
+						} else {
+							printk("channelauto test %ld: started (announce 3s; see NINI result/status)\n",
+							       channel);
+						}
 					}
 				}
 			} else {
@@ -1308,7 +1349,7 @@ static void console_thread(void)
 			/* Use the same radio-operation busy gate as HID. */
 			uint8_t st = rcv_cmd_rssi_scan();
 			if (st == RCV_HID_ST_EBUSY) {
-				printk("RSSI scan already in progress\n");
+				printk("RSSI scan busy (in progress or NINI migration active)\n");
 			} else if (st == RCV_HID_ST_STARTED) {
 				printk("RSSI scan started\n");
 			}
@@ -1324,6 +1365,11 @@ static void console_thread(void)
 					printk("Receiver RF channel set to %d (local only)\n", (int)channel);
 				} else {
 					printk("Receiver RF channel change failed or radio is busy\n");
+#if CONFIG_NINI_CHANNELAUTO
+					if (nini_channel_esb_is_active()) {
+						printk("NINI migration active: local channel refused; use 'send all channel <n>' for fleet or wait/off\n");
+					}
+#endif
 				}
 			}
 		} else if (strcmp(argv[0], command_clearchannel) == 0) {
@@ -1332,6 +1378,11 @@ static void console_thread(void)
 				printk("Receiver RF channel cleared (local only)\n");
 			} else {
 				printk("Receiver RF channel clear failed (status %u)\n", st);
+#if CONFIG_NINI_CHANNELAUTO
+				if (nini_channel_esb_is_active()) {
+					printk("NINI migration active: local clearchannel refused; use 'send all clearchannel' for fleet or wait/off\n");
+				}
+#endif
 			}
 		} else if (strcmp(argv[0], command_send) == 0) {
 			console_handle_send(arg, arg2, arg3, arg4, arg5);

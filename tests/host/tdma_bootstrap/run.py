@@ -64,7 +64,7 @@ variables = '''tdma_cap_ladder tdma_config_epoch
     tdma_dynamic_active_count tdma_dynamic_slot_ticks tdma_active_mask
     tdma_last_reconfig_time tdma_last_reconfig_valid tdma_cap_level tdma_published_cap_level
     tdma_loss_trigger_streak_ticks tdma_loss_recover_streak_ticks
-    tdma_loss_probe_streak_ticks tdma_loss_pool_received tdma_loss_pool_gaps
+    tdma_loss_probe_streak_ticks tdma_loss_sweep_streak_ticks tdma_loss_pool_received tdma_loss_pool_gaps
     tdma_loss_pool_ticks test_all_enabled tracker_store_ready
     tdma_shadow_last_seen_ms tdma_shadow_ever_ping_mask tdma_shadow_ever_data_mask
     tdma_shadow_live_evidence_mask tdma_shadow_desired_mask

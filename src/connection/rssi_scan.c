@@ -7,6 +7,9 @@
 #include "connection/rssi_scan_fem.h"
 
 #include "connection/esb.h"
+#if CONFIG_NINI_CHANNELAUTO
+#include "connection/nini_channel_esb.h"
+#endif
 
 #include <esb.h>
 
@@ -265,6 +268,12 @@ static struct {
 
 void rssi_scan_run_and_print(void)
 {
+#if CONFIG_NINI_CHANNELAUTO
+	if (nini_channel_esb_is_active()) {
+		printk("RSSI scan busy: NINI channel migration active\n");
+		return;
+	}
+#endif
 	int admission = esb_radio_operation_begin();
 	if (admission) {
 		printk(admission == -EBUSY ? "RSSI scan busy: radio in use\n" :

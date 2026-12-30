@@ -46,6 +46,9 @@ CASES = (
     'decision-layout-boundary',
     'decision-pending-membership',
     'decision-genuine-loss',
+    'sweep-deadzone',
+    'sweep-loss-reset',
+    'reconfig-spacing-hold',
 )
 
 

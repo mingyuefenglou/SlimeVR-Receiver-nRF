@@ -47,7 +47,7 @@ fork 专属功能须 tracker / receiver / host 工具**版本配套**使用。
 * **三通道灯语**：`CONFIG_NINI_LED_DAILY`（仅本板开启）——`led_nini.c` 整体替换上游 `led.c`，绿/蓝/红各自有仲裁与相位机、并行渲染；其它板不受影响
 * **按键**：单击关机须全部 tracker 确认离线才全彩（20s 超时红双闪）；配对态单击 = 退出配对；按住期间蓝灭 + 绿快闪
 * **console**：`ledbright` / `ledmap`（NVS 持久化）
-* **换信道迁移（H1b0，开发线）**：自研 `nini_channel` 迁移事务引擎，固定 3 秒通告、真实 commit、原 roster 恢复、10 秒超时回滚与 off/cancel；`channelauto test/status/off`，`send all channel` 同路径。自动判决与开机默认开启留 H1b1；旧 SET/CLEAR 空口格式不变
+* **换信道迁移（H1b0+，开发线）**：自研 `nini_channel` 迁移事务引擎——固定 3 秒通告、真实 commit、原 roster 恢复、10 秒恢复判据（当前拍 `ready_mask` 覆盖 `required_mask` 即通过，不受 `eligible`/`cap_pending`/`layout_epoch` 瞬态误伤）、POSTCHECK 10 个 0.9–1.8s 有效区间（滑动跳过瞬态、累计无效 >3s 或墙钟 >20s 才回滚、每台 required ≥9 区间命中、聚合丢包 >20% 回滚）、回滚四元组由最初存储字节 `old_stored` 重建（默认 0xFF→CLEAR、显式 84→SET 84、ch0 128→SET ch0 wire 0、显式 52→SET 52；回滚豁免 roster 取消，登记失败按 200ms 重试、5s 预算）、根因 `root_result` 跨回滚/恢复保留、取消来源 `cancel_origin`、APPLY_WAIT/ROLLBACK_APPLY 4s 看门狗与迟到物理 commit 补监管、仅硬件 fault 进 `RADIO_FAULT`（`off` 可清，无软件永久锁死）。`channelauto status` 打印 7 行现场快照，`channelauto test [<0-100>|clearchannel]`/`send all channel` 同路径，`off` 取消/清软件态；失败的 `test`/`send all` 打印短标签 `NINI reject:`（`TEST_ALL` 会提示先 `send all test off`），每次事务终态打印唯一 `NINI result:`。无参 `channelauto test` 修复 ch0 二次 decode（目标 0→2）；活动期 `rssi_scan`/本机 `channel` 被软互斥闸拒绝；`esb_thread` 在任何 startup 结果前初始化迁移 worker。旧 SET/CLEAR 空口格式不变；自动判决与开机默认开启留 H1b1
 * **FEM**：AT2401C 由 MPSL Simple GPIO 驱动管理（CTX P0.17 / CRX P0.15，settle 2µs）；正常 ESB 收发与 `channel_apply` 不手工操作 PA/LNA，只有完全退出 ESB 的 raw RSSI 扫描使用专用 prepare/release
 
 ## SDK 与编译环境

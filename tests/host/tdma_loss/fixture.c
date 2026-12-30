@@ -701,6 +701,76 @@ static void decision_genuine_loss(void)
 	}
 }
 
+static void sweep_deadzone(void)
+{
+	/* [10%,20%) 死区：15% 丢包 119 拍不动，第 120 拍慢试探升一档 */
+	repeat(119, 170, 30);
+	assert(tdma_cap_level == 3);
+	tick(170, 30);
+	assert(tdma_cap_level == 2);
+	/* 精确 10% 进 sweep：119 拍不升、120 拍升 */
+	tdma_published_cap_level = tdma_cap_level;
+	repeat(119, 180, 20);
+	assert(tdma_cap_level == 2);
+	tick(180, 20);
+	assert(tdma_cap_level == 1);
+	/* 跨区间混喂不串档：50 拍 10% + 1 拍 25% 清空 + 50 拍 10% 仍不升 */
+	tdma_published_cap_level = tdma_cap_level;
+	repeat(50, 180, 20);
+	tick(150, 50);
+	repeat(50, 180, 20);
+	assert(tdma_cap_level == 1);
+	/* 精确 5% 走 probe（60 拍）不进 sweep */
+	tdma_published_cap_level = tdma_cap_level;
+	repeat(60, 1900, 100);
+	assert(tdma_cap_level == 0);
+}
+
+static void sweep_loss_reset(void)
+{
+	repeat(100, 170, 30);
+	assert(tdma_cap_level == 3);
+	/* >20% 一拍清空 sweep 且开始 DOWN 触发 streak */
+	tick(150, 50);
+	assert(tdma_cap_level == 3);
+	repeat(100, 170, 30);
+	assert(tdma_cap_level == 3);
+	/* 连续 5 拍 >20% 原 DOWN 保护仍在数秒内打回原档 */
+	repeat(4, 150, 50);
+	assert(tdma_cap_level == 3);
+	tick(150, 50);
+	assert(tdma_cap_level == 4);
+}
+
+static void reconfig_spacing_hold(void)
+{
+	/* 15s 发布间距前置：间距未满绝不改 cap_level（不产生 cap_pending 悬挂） */
+	tdma_last_reconfig_time = now;
+	tdma_last_reconfig_valid = true;
+	repeat(14, 200, 0);
+	assert(tdma_cap_level == 3);
+	assert(tdma_cap_level == tdma_published_cap_level);
+	/* 第 15 拍（elapsed==15000）才允许步进一档 */
+	tick(200, 0);
+	assert(tdma_cap_level == 2);
+	assert(tdma_published_cap_level == 3);
+	tdma_published_cap_level = 2;
+
+	/* 间距末尾若证据已反弹：旧 clean 证据已清零，不拿旧证据误步进 */
+	tdma_cap_level = 3;
+	tdma_published_cap_level = 3;
+	tdma_loss_reset_windows();
+	tdma_last_reconfig_time = now;
+	tdma_last_reconfig_valid = true;
+	repeat(10, 200, 0);
+	repeat(5, 170, 30);
+	assert(tdma_cap_level == 3);
+	tick(200, 0);
+	assert(tdma_cap_level == 3);
+	repeat(9, 200, 0);
+	assert(tdma_cap_level == 2);
+}
+
 #if defined(TEST_RELAY_SOURCE)
 /* One policy owns the loss ladder and relay lifecycle. Use the production
  * quality accounting, auto policy and loss controller in the same timeline. */
@@ -899,6 +969,9 @@ static const struct {
 	{"decision-layout-boundary", decision_layout_boundary},
 	{"decision-pending-membership", decision_pending_membership},
 	{"decision-genuine-loss", decision_genuine_loss},
+	{"sweep-deadzone", sweep_deadzone},
+	{"sweep-loss-reset", sweep_loss_reset},
+	{"reconfig-spacing-hold", reconfig_spacing_hold},
 };
 
 int main(int argc, char **argv)

@@ -133,6 +133,9 @@ static const uint16_t tdma_cap_ladder[] = {220, 180, 150, 130, 115};
 #define TDMA_LOSS_RECOVER_TICKS 10
 #define TDMA_LOSS_PROBE_PERMILLE 100
 #define TDMA_LOSS_PROBE_TICKS 60
+/* [10%,20%) 慢性区间：每攒满 120 个 credited ticks 慢试探升一档，打破死区；
+ * 升后若 >20% 原 5-tick DOWN 会在数秒内打回原档（负反馈自校验）。 */
+#define TDMA_LOSS_SWEEP_TICKS 120
 #define TDMA_LOSS_MIN_SAMPLES 100      /* pool sparse ticks until enough evidence */
 #define TDMA_LOSS_RECONFIG_MIN_MS 15000 /* min spacing between ladder steps */
 #define TDMA_SYNC_EXTRAP_MAX_TICKS (10u * 32768u) /* skip frozen-skew extrapolation beyond this PING age */
@@ -264,6 +267,7 @@ static uint8_t tdma_published_cap_level; /* level in effect in the live layout *
 static uint8_t tdma_loss_trigger_streak_ticks;
 static uint8_t tdma_loss_recover_streak_ticks;
 static uint8_t tdma_loss_probe_streak_ticks;
+static uint8_t tdma_loss_sweep_streak_ticks;
 /* Samples determine when to judge a pool; its nonempty 1 s ticks credit streaks. */
 static uint32_t tdma_loss_pool_received;
 static uint32_t tdma_loss_pool_gaps;
@@ -280,6 +284,7 @@ static void tdma_loss_reset_windows(void)
 	tdma_loss_trigger_streak_ticks = 0;
 	tdma_loss_recover_streak_ticks = 0;
 	tdma_loss_probe_streak_ticks = 0;
+	tdma_loss_sweep_streak_ticks = 0;
 	tdma_loss_pool_received = 0;
 	tdma_loss_pool_gaps = 0;
 	tdma_loss_pool_ticks = 0;
@@ -1643,6 +1648,11 @@ enum esb_radio_startup {
 	ESB_RADIO_STARTUP_FAILED,
 };
 static atomic_t radio_startup_state;
+#if CONFIG_NINI_CHANNELAUTO
+/* NINI 迁移活动期的软互斥闸：外部非集合替换操作（rssi_scan/本机 channel/
+ * 上游 auto）被 radio_operation_begin 拒绝；NINI 自己的迁移与 OTA/raw 豁免。 */
+static atomic_t nini_migration_hold;
+#endif
 /* Migration owns an ACK overlay; echoes are not execution barriers. */
 static uint8_t pending_channel;
 static uint8_t channel_command;
@@ -1678,6 +1688,11 @@ static int radio_operation_begin(bool replace_collection, bool require_radio)
 	if (esb_radio_fault || (require_radio && startup == ESB_RADIO_STARTUP_FAILED)) {
 		return -EIO;
 	}
+#if CONFIG_NINI_CHANNELAUTO
+	if (!replace_collection && atomic_get(&nini_migration_hold)) {
+		return -EBUSY;
+	}
+#endif
 	if (startup == ESB_RADIO_STARTING || !atomic_cas(&radio_operation_busy, 0, 1)) {
 		return -EBUSY;
 	}
@@ -1694,6 +1709,33 @@ static int radio_operation_begin(bool replace_collection, bool require_radio)
 	}
 	return 0;
 }
+
+#if CONFIG_NINI_CHANNELAUTO
+/* NINI 自己的迁移请求：与 radio_operation_begin(false, true) 相同排除
+ * OTA/raw/占用，但不受自己的 nini_migration_hold 闸门阻拦。 */
+static int nini_channel_radio_begin(void)
+{
+	enum esb_radio_startup startup = atomic_get(&radio_startup_state);
+	if (esb_radio_fault || startup == ESB_RADIO_STARTUP_FAILED) {
+		return -EIO;
+	}
+	if (startup == ESB_RADIO_STARTING || !atomic_cas(&radio_operation_busy, 0, 1)) {
+		return -EBUSY;
+	}
+	if (esb_ota_relay_is_active() || receiver_ota_is_active()
+	    || data_collect_is_active() || data_collect_batch_is_active()) {
+		atomic_set(&radio_operation_busy, 0);
+		return -EBUSY;
+	}
+	for (uint8_t i = 0; i < MAX_TRACKERS; ++i) {
+		if (esb_ota_relay_abort_pending(i)) {
+			atomic_set(&radio_operation_busy, 0);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+#endif
 
 int esb_radio_operation_begin(void)
 {
@@ -2039,8 +2081,6 @@ static void tdma_sync_stats_reset(void)
  * Publication and debounce stay owned by tdma_recalculate. */
 static void tdma_loss_controller_update(int64_t now)
 {
-	ARG_UNUSED(now);
-
 	uint32_t tick_received = 0;
 	uint32_t tick_gaps = 0;
 	struct esb_auto_loss_snapshot evidence;
@@ -2149,6 +2189,8 @@ static void tdma_loss_controller_update(int64_t now)
 	bool above_trigger = scaled_gaps > (uint64_t)TDMA_LOSS_TRIGGER_PERMILLE * pool_samples;
 	bool below_recover = scaled_gaps < (uint64_t)TDMA_LOSS_RECOVER_PERMILLE * pool_samples;
 	bool below_probe = scaled_gaps < (uint64_t)TDMA_LOSS_PROBE_PERMILLE * pool_samples;
+	bool in_sweep = scaled_gaps >= (uint64_t)TDMA_LOSS_PROBE_PERMILLE * pool_samples
+		&& scaled_gaps < (uint64_t)TDMA_LOSS_TRIGGER_PERMILLE * pool_samples;
 	uint32_t loss_permille = scaled_gaps / pool_samples;
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 	tdma_loss_last_permille = loss_permille;
@@ -2159,6 +2201,22 @@ static void tdma_loss_controller_update(int64_t now)
 		= below_recover ? MIN(tdma_loss_recover_streak_ticks + credited_ticks, TDMA_LOSS_RECOVER_TICKS) : 0;
 	tdma_loss_probe_streak_ticks
 		= below_probe ? MIN(tdma_loss_probe_streak_ticks + credited_ticks, TDMA_LOSS_PROBE_TICKS) : 0;
+	tdma_loss_sweep_streak_ticks
+		= in_sweep ? MIN(tdma_loss_sweep_streak_ticks + credited_ticks, TDMA_LOSS_SWEEP_TICKS) : 0;
+
+	/* 15s 发布间距前置检查：间距未满时绝不修改 tdma_cap_level（否则提前产生
+	 * tdma_cap_level != tdma_published_cap_level 的 cap_pending 悬挂最长 15s，
+	 * 期间 controller 停攒证据且毒化 NINI 准入）。streak 已封顶等待，间距到后
+	 * 下一拍若最新 pool 仍满足方向即刻只步进 1 档并由 tdma_recalculate 立即发布。 */
+	int64_t last_reconfig_ms;
+	bool last_reconfig_valid;
+	unsigned int spacing_key = irq_lock();
+	last_reconfig_ms = tdma_last_reconfig_time;
+	last_reconfig_valid = tdma_last_reconfig_valid;
+	irq_unlock(spacing_key);
+	if (last_reconfig_valid && now - last_reconfig_ms < TDMA_LOSS_RECONFIG_MIN_MS) {
+		return;
+	}
 
 	if (tdma_loss_trigger_streak_ticks >= TDMA_LOSS_TRIGGER_TICKS && tdma_cap_level < TDMA_CAP_LEVEL_MAX) {
 		tdma_cap_level++;
@@ -2174,7 +2232,8 @@ static void tdma_loss_controller_update(int64_t now)
 			pool_gaps
 		);
 	} else if ((tdma_loss_recover_streak_ticks >= TDMA_LOSS_RECOVER_TICKS
-				|| tdma_loss_probe_streak_ticks >= TDMA_LOSS_PROBE_TICKS)
+				|| tdma_loss_probe_streak_ticks >= TDMA_LOSS_PROBE_TICKS
+				|| tdma_loss_sweep_streak_ticks >= TDMA_LOSS_SWEEP_TICKS)
 			   && tdma_cap_level > 0) {
 		tdma_cap_level--;
 		tdma_loss_reset_windows();
@@ -6932,7 +6991,24 @@ struct channel_change_spec {
 
 static int channel_change_start(const struct channel_change_spec *spec)
 {
-	int err = esb_radio_operation_begin();
+	if (!spec || (spec->command != ESB_PONG_FLAG_SET_CHANNEL
+		      && spec->command != ESB_PONG_FLAG_CLEAR_CHANNEL)) {
+		return -EINVAL;
+	}
+	if (spec->command == ESB_PONG_FLAG_SET_CHANNEL
+	    && esb_rf_channel_decode(spec->encoded) > 100) {
+		LOG_ERR("Channel change refused: invalid SET encoded=%u", spec->encoded);
+		return -EINVAL;
+	}
+	int err;
+#if CONFIG_NINI_CHANNELAUTO
+	if (spec->nini) {
+		err = nini_channel_radio_begin();
+	} else
+#endif
+	{
+		err = esb_radio_operation_begin();
+	}
 	if (err) {
 		return err;
 	}
@@ -6956,8 +7032,14 @@ static int channel_change_start(const struct channel_change_spec *spec)
 #endif
 	uint8_t home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
 	if (spec->nini) {
-		if (spec->roster_revision != tracker_roster_revision
-		    || (spec->required_mask & ~mask) || home != spec->expected_home || esb_pairing) {
+		bool rollback_kind = false;
+#if CONFIG_NINI_CHANNELAUTO
+		rollback_kind = spec->kind == NINI_CHANNEL_ROLLBACK;
+#endif
+		/* 回滚豁免 roster 相等与 required 子集（救援被删/掉队成员时仍须能回） */
+		if ((!rollback_kind && (spec->roster_revision != tracker_roster_revision
+					|| (spec->required_mask & ~mask)))
+		    || home != spec->expected_home || esb_pairing) {
 			irq_unlock(key);
 			k_mutex_unlock(&tracker_store_lock);
 			esb_radio_operation_end();
@@ -7010,25 +7092,81 @@ static int channel_change_begin(uint8_t encoded, uint8_t command, bool manual,
 }
 
 #if CONFIG_NINI_CHANNELAUTO
-static void nini_deliver_result(int err, bool cancelled)
+/* 任何非 0 返回的 reject_out 都带非 0 reason_bits 与一致现场字段。 */
+static void nini_fill_reject(struct esb_nini_reject_info *out, uint8_t stage,
+			     int start_err, uint32_t reason_bits)
 {
-	if (!nini_migration_result_cb) {
+	if (!out) {
 		return;
 	}
+	memset(out, 0, sizeof(*out));
+	unsigned int key = irq_lock();
+	uint32_t active = tdma_active_mask;
+	uint32_t ready = decision_ready_mask & tdma_active_mask;
+	uint8_t home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
+	uint32_t desired = atomic_get(&tdma_shadow_desired_mask);
+	uint32_t pj = atomic_get(&tdma_shadow_pending_join_mask);
+	uint32_t pl = atomic_get(&tdma_shadow_pending_leave_mask);
+	uint32_t op_busy = atomic_get(&radio_operation_busy);
+	uint8_t cap_lvl = tdma_cap_level;
+	uint8_t pub_cap = tdma_published_cap_level;
+	bool pair = esb_pairing || esb_clearing;
+	bool relay_active = false;
+#if defined(CONFIG_RELAY)
+	relay_active = relay_profile
+		|| (tdma_staged.valid && (tdma_staged.p.profile || tdma_staged.native_followup))
+		|| k_uptime_get() < tdma_staged.native_guard_until_ms;
+#endif
+	irq_unlock(key);
+	out->active_mask = (uint16_t)active;
+	out->desired_mask = (uint16_t)desired;
+	out->ready_mask = (uint16_t)ready;
+	out->pending_join_mask = (uint16_t)pj;
+	out->pending_leave_mask = (uint16_t)pl;
+	out->home = home;
+	out->cap_level = cap_lvl;
+	out->published_cap_level = pub_cap;
+	out->radio_op_busy = (uint8_t)op_busy;
+	out->relay_busy = relay_active ? 1 : 0;
+	out->pairing = pair ? 1 : 0;
+	out->stage = stage;
+	out->start_err = start_err;
+	if (start_err != 0 || reason_bits != 0) {
+		out->reason_bits = reason_bits != 0 ? reason_bits
+						    : ESB_NINI_R_START_REFUSED;
+	} else {
+		out->reason_bits = 0;
+		out->stage = NINI_REJECT_STAGE_NONE;
+	}
+}
+
+static void nini_deliver_result(int err, uint8_t outcome)
+{
+	if (!nini_migration_result_cb) {
+		LOG_WRN("NINI result dropped: no callback (outcome=%u err=%d)", outcome, err);
+		return;
+	}
+	unsigned int key = irq_lock();
+	uint32_t roster_rev = tracker_roster_revision;
+	uint32_t reset_epoch = auto_loss_reset_epoch;
+	uint8_t layout_epoch = tdma_config_epoch;
+	irq_unlock(key);
 	uint8_t actual = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
 	struct esb_nini_migration_result result = {
 		.generation = channel_change_generation,
-		.roster_revision = channel_change_roster_revision,
+		.roster_revision = roster_rev,
 		.required_mask = channel_change_required_mask,
-		.reset_epoch = auto_loss_reset_epoch,
+		.reset_epoch = reset_epoch,
 		.kind = (enum nini_channel_kind)channel_change_nini_kind,
 		.expected_home = channel_change_old_home,
 		.resolved_target = channel_change_resolved_target,
 		.actual_home = actual,
-		.layout_epoch = tdma_config_epoch,
-		.commit_errno = cancelled ? -ECANCELED : err,
+		.layout_epoch = layout_epoch,
+		.outcome = outcome,
+		.commit_errno = outcome == NINI_CHANNEL_ESB_COMMIT
+			? err : (err != 0 ? err : -ECANCELED),
 		.committed_at_ms = channel_change_committed_at_ms,
-		.radio_fault = !cancelled && err && esb_radio_fault,
+		.radio_fault = esb_radio_fault,
 	};
 	nini_migration_result_cb(&result);
 }
@@ -7061,23 +7199,165 @@ bool esb_nini_migration_business_active(void)
 #endif
 }
 
-int esb_nini_channel_request(const struct esb_nini_migration_request *request)
+void esb_nini_set_migration_hold(bool hold)
 {
+	atomic_set(&nini_migration_hold, hold ? 1 : 0);
+}
+
+bool esb_nini_radio_fault(void)
+{
+	return esb_radio_fault;
+}
+
+uint8_t esb_nini_radio_startup_state(void)
+{
+	return (uint8_t)atomic_get(&radio_startup_state);
+}
+
+uint8_t esb_get_receiver_channel_stored(void)
+{
+	return receiver_rf_channel;
+}
+
+void esb_nini_get_diag_info(struct esb_nini_diag_info *out)
+{
+	if (!out) {
+		return;
+	}
+	unsigned int key = irq_lock();
+	out->active_mask = (uint16_t)tdma_active_mask;
+	out->desired_mask = (uint16_t)atomic_get(&tdma_shadow_desired_mask);
+	out->ready_mask = (uint16_t)(decision_ready_mask & tdma_active_mask);
+	out->pending_join_mask = (uint16_t)atomic_get(&tdma_shadow_pending_join_mask);
+	out->pending_leave_mask = (uint16_t)atomic_get(&tdma_shadow_pending_leave_mask);
+	out->home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
+	out->cap_level = tdma_cap_level;
+	out->published_cap_level = tdma_published_cap_level;
+	out->cap_pending = tdma_cap_level != tdma_published_cap_level ? 1 : 0;
+	out->eligible = esb_loss_operations_idle() ? 1 : 0;
+	out->radio_fault = esb_radio_fault ? 1 : 0;
+	out->startup_state = (uint8_t)atomic_get(&radio_startup_state);
+	out->layout_epoch = tdma_config_epoch;
+	out->roster_revision = tracker_roster_revision;
+	out->reset_epoch = auto_loss_reset_epoch;
+	irq_unlock(key);
+}
+
+int esb_nini_channel_request(const struct esb_nini_migration_request *request,
+			     struct esb_nini_reject_info *reject_out)
+{
+	if (reject_out) {
+		memset(reject_out, 0, sizeof(*reject_out));
+	}
 	if (!request || !request->generation || (request->required_mask >> 16)
-	    || request->resolved_target > 100 || request->expected_home > 100) {
+	    || request->resolved_target > 100 || request->expected_home > 100
+	    || (uint8_t)request->kind > NINI_CHANNEL_ROLLBACK
+	    || (uint8_t)request->origin > NINI_CHANNEL_AUTO) {
+		nini_fill_reject(reject_out, NINI_REJECT_STAGE_PARAM, -EINVAL,
+				 ESB_NINI_R_BAD_PARAM);
 		return -EINVAL;
 	}
-	struct esb_auto_loss_snapshot snapshot;
-	esb_get_auto_loss_snapshot(&snapshot);
-	if (!snapshot.eligible || snapshot.cap_pending
-	    || snapshot.home != request->expected_home
-	    || request->roster_revision != tracker_roster_revision) {
+	if (request->command == NINI_CHANNEL_SET) {
+		if (esb_rf_channel_encode(request->resolved_target) != request->encoded_target) {
+			nini_fill_reject(reject_out, NINI_REJECT_STAGE_PARAM, -EINVAL,
+					 ESB_NINI_R_BAD_TUPLE);
+			return -EINVAL;
+		}
+	} else if (request->command == NINI_CHANNEL_CLEAR) {
+		if (request->encoded_target != ESB_RF_CHANNEL_DEFAULT
+		    || request->resolved_target
+			       != esb_rf_channel_resolve(ESB_RF_CHANNEL_DEFAULT)) {
+			nini_fill_reject(reject_out, NINI_REJECT_STAGE_PARAM, -EINVAL,
+					 ESB_NINI_R_BAD_TUPLE);
+			return -EINVAL;
+		}
+	} else {
+		nini_fill_reject(reject_out, NINI_REJECT_STAGE_PARAM, -EINVAL,
+				 ESB_NINI_R_BAD_PARAM);
+		return -EINVAL;
+	}
+
+	const bool rollback = request->kind == NINI_CHANNEL_ROLLBACK;
+	unsigned int key = irq_lock();
+	uint32_t roster_now = tracker_roster_revision;
+	uint32_t desired = atomic_get(&tdma_shadow_desired_mask);
+	uint32_t pj = atomic_get(&tdma_shadow_pending_join_mask);
+	uint32_t pl = atomic_get(&tdma_shadow_pending_leave_mask);
+	uint32_t op_busy = atomic_get(&radio_operation_busy);
+	uint8_t startup = (uint8_t)atomic_get(&radio_startup_state);
+	bool pair = esb_pairing || esb_clearing;
+	bool fault = esb_radio_fault;
+	bool test_all = atomic_get(&test_all_state_valid) && atomic_get(&test_all_enabled);
+	uint32_t active_now = tdma_active_mask;
+	uint8_t home_now = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
+	bool cap_pending_now = tdma_cap_level != tdma_published_cap_level;
+	bool eligible_now = esb_loss_operations_idle();
+	irq_unlock(key);
+	bool business = esb_nini_migration_business_active();
+
+	uint32_t bits = 0;
+	if (fault) {
+		bits |= ESB_NINI_R_RADIO_FAULT;
+	}
+	if (startup != ESB_RADIO_READY) {
+		bits |= ESB_NINI_R_STARTUP;
+	}
+	if (pair) {
+		bits |= ESB_NINI_R_PAIRING;
+	}
+	if (business) {
+		bool ota_raw = esb_ota_relay_is_active() || receiver_ota_is_active()
+			|| data_collect_is_active() || data_collect_batch_is_active();
+		for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
+			if (esb_ota_relay_abort_pending(i)) {
+				ota_raw = true;
+				break;
+			}
+		}
+		bits |= ota_raw ? ESB_NINI_R_OTA_RAW : ESB_NINI_R_RELAY_GUARD;
+	}
+	if (home_now != request->expected_home) {
+		bits |= ESB_NINI_R_HOME_MISMATCH;
+	}
+	if (!rollback) {
+		bool explained = false;
+		if (cap_pending_now) {
+			bits |= ESB_NINI_R_CAP_PENDING;
+			explained = true;
+		}
+		if (op_busy != 0) {
+			bits |= ESB_NINI_R_RADIO_OP_BUSY;
+			explained = true;
+		}
+		if (test_all) {
+			bits |= ESB_NINI_R_TEST_ALL;
+			explained = true;
+		}
+		if (active_now != desired || pj || pl) {
+			bits |= ESB_NINI_R_MASK_TRANSIENT;
+			explained = true;
+		}
+		if (request->roster_revision != roster_now) {
+			bits |= ESB_NINI_R_ROSTER_CHANGED;
+			explained = true;
+		}
+		const uint32_t clear_reasons = ESB_NINI_R_RADIO_FAULT | ESB_NINI_R_STARTUP
+			| ESB_NINI_R_PAIRING | ESB_NINI_R_OTA_RAW | ESB_NINI_R_RELAY_GUARD
+			| ESB_NINI_R_CAP_PENDING | ESB_NINI_R_RADIO_OP_BUSY
+			| ESB_NINI_R_TEST_ALL | ESB_NINI_R_MASK_TRANSIENT;
+		if (!eligible_now && !(bits & clear_reasons) && !explained) {
+			bits |= ESB_NINI_R_INELIGIBLE;
+		}
+		if (request->origin == NINI_CHANNEL_AUTO
+		    && __builtin_popcount(request->required_mask) > 10) {
+			bits |= ESB_NINI_R_AUTO_LIMIT;
+		}
+	}
+	if (bits != 0) {
+		nini_fill_reject(reject_out, NINI_REJECT_STAGE_SNAPSHOT, -EBUSY, bits);
 		return -EBUSY;
 	}
-	if (request->origin == NINI_CHANNEL_AUTO
-	    && __builtin_popcount(request->required_mask) > 10) {
-		return -EBUSY;
-	}
+
 	const struct channel_change_spec spec = {
 		.encoded = request->encoded_target,
 		.command = request->command == NINI_CHANNEL_CLEAR
@@ -7088,11 +7368,36 @@ int esb_nini_channel_request(const struct esb_nini_migration_request *request)
 		.nini = true,
 		.generation = request->generation,
 		.required_mask = request->required_mask,
-		.roster_revision = request->roster_revision,
+		.roster_revision = rollback ? roster_now : request->roster_revision,
 		.origin = request->origin,
 		.kind = request->kind,
 	};
-	return channel_change_start(&spec);
+	int err = channel_change_start(&spec);
+	if (err != 0) {
+		uint32_t sbits = 0;
+		if (err == -EIO) {
+			sbits = fault ? ESB_NINI_R_RADIO_FAULT : ESB_NINI_R_STARTUP;
+		} else {
+			if (business) {
+				sbits |= ESB_NINI_R_RELAY_GUARD;
+			}
+			if (!rollback && roster_now != request->roster_revision) {
+				sbits |= ESB_NINI_R_ROSTER_CHANGED;
+			}
+			if (esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel))
+			    != request->expected_home) {
+				sbits |= ESB_NINI_R_HOME_MISMATCH;
+			}
+			if (sbits == 0) {
+				sbits = err == -EBUSY ? ESB_NINI_R_RADIO_OP_BUSY
+						      : ESB_NINI_R_START_REFUSED;
+			}
+		}
+		nini_fill_reject(reject_out, NINI_REJECT_STAGE_START, err, sbits);
+		return err;
+	}
+	nini_fill_reject(reject_out, NINI_REJECT_STAGE_NONE, 0, 0);
+	return 0;
 }
 
 bool esb_nini_channel_cancel(uint32_t generation)
@@ -7118,20 +7423,29 @@ static void channel_change_poll(void)
 	if (!atomic_get(&channel_change_pending)) {
 		return;
 	}
-	bool cancel = false;
 #if CONFIG_NINI_CHANNELAUTO
+	bool nini_cancel = false;
+	uint8_t nini_outcome = NINI_CHANNEL_ESB_COMMIT;
 	unsigned int key = irq_lock();
-	cancel = channel_change_cancel_generation == channel_change_generation
-		  || tracker_roster_revision != channel_change_roster_revision;
-	if (cancel) {
+	bool gen_cancel = channel_change_nini && channel_change_cancel_generation != 0
+		&& channel_change_cancel_generation == channel_change_generation;
+	bool roster_cancel = channel_change_nini
+		&& channel_change_nini_kind != NINI_CHANNEL_ROLLBACK
+		&& tracker_roster_revision != channel_change_roster_revision;
+	if (gen_cancel || roster_cancel) {
+		nini_cancel = true;
+		nini_outcome = gen_cancel ? NINI_CHANNEL_ESB_CANCEL_USER
+			: (roster_cancel ? NINI_CHANNEL_ESB_ABORT_ROSTER
+					 : NINI_CHANNEL_ESB_ABORT_ERROR);
 		atomic_set(&channel_change_pending, 0);
 		channel_target_mask = 0;
 		channel_change_committed_at_ms = 0;
 	}
 	irq_unlock(key);
-	if (cancel) {
-		LOG_WRN("NINI channel migration cancelled before apply (roster/off)");
-		nini_deliver_result(-ECANCELED, true);
+	if (nini_cancel) {
+		LOG_WRN("Channel migration cancelled before apply (outcome=%u gen=%u nini=%u)",
+			nini_outcome, channel_change_generation, channel_change_nini);
+		nini_deliver_result(-ECANCELED, nini_outcome);
 		if (channel_change_done_cb) {
 			channel_change_done_cb(false);
 		}
@@ -7146,14 +7460,21 @@ static void channel_change_poll(void)
 		return;
 	}
 	atomic_set(&channel_change_pending, 0);
-	int err = channel_apply(pending_channel);
+	int err;
+	if (channel_command == ESB_PONG_FLAG_SET_CHANNEL
+	    && esb_rf_channel_decode(pending_channel) > 100) {
+		LOG_ERR("Channel apply refused: bad pending SET encoded=%u", pending_channel);
+		err = -EINVAL;
+	} else {
+		err = channel_apply(pending_channel);
+	}
 	channel_change_committed_at_ms = err ? 0 : k_uptime_get();
 	if (err) {
 		LOG_ERR("Receiver channel migration failed: %d", err);
 	}
 #if CONFIG_NINI_CHANNELAUTO
 	if (channel_change_nini) {
-		nini_deliver_result(err, false);
+		nini_deliver_result(err, NINI_CHANNEL_ESB_COMMIT);
 	} else
 #endif
 	if (channel_change_automatic) {
@@ -7320,6 +7641,11 @@ static void esb_thread(void)
 			}
 		}
 	}
+#if CONFIG_NINI_CHANNELAUTO
+	/* NINI 迁移引擎在任何 startup 结果之前初始化：startup 失败时 worker 仍
+	 *  awake，status/reject 能如实报告 STARTUP，而不是永睡信号量。 */
+	nini_channel_esb_init(receiver_device_addr);
+#endif
 	if (err) {
 		LOG_ERR("Radio startup failed: %d", err);
 		set_status(SYS_STATUS_CONNECTION_ERROR, true);
@@ -7332,9 +7658,7 @@ static void esb_thread(void)
 		esb_start_pairing();
 	}
 	atomic_set(&radio_startup_state, ESB_RADIO_READY);
-#if CONFIG_NINI_CHANNELAUTO
-	nini_channel_esb_init(receiver_device_addr);
-#else
+#if !CONFIG_NINI_CHANNELAUTO
 	auto_channel_init(receiver_device_addr);
 #endif
 

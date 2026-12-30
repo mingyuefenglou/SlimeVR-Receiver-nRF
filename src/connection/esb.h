@@ -338,19 +338,28 @@ struct esb_nini_migration_result {
 	uint8_t resolved_target;
 	uint8_t actual_home;
 	uint8_t layout_epoch;
+	uint8_t outcome; /* enum nini_channel_esb_outcome */
 	int commit_errno;
 	int64_t committed_at_ms;
 	bool radio_fault;
 };
 typedef void (*esb_nini_migration_result_cb_t)(const struct esb_nini_migration_result *result);
 void esb_set_nini_migration_result_cb(esb_nini_migration_result_cb_t cb);
-int esb_nini_channel_request(const struct esb_nini_migration_request *request);
+int esb_nini_channel_request(const struct esb_nini_migration_request *request,
+			     struct esb_nini_reject_info *reject_out);
 /* Request cancellation in the ESB owner thread. Returns false if the matching
  * pending transaction has already committed or never existed. */
 bool esb_nini_channel_cancel(uint32_t generation);
 uint32_t esb_nini_roster_revision(void);
 /* OTA/raw/pairing/relay/radio-fault have priority over migration recovery. */
 bool esb_nini_migration_business_active(void);
+/* NINI 活动期持有软互斥闸：外部非集合替换的射频操作（rssi_scan/本机 channel/
+ * 上游 auto）返回 -EBUSY；NINI 自己的迁移与 OTA/raw 不受该闸阻拦。 */
+void esb_nini_set_migration_hold(bool hold);
+bool esb_nini_radio_fault(void);
+uint8_t esb_nini_radio_startup_state(void);
+uint8_t esb_get_receiver_channel_stored(void);
+void esb_nini_get_diag_info(struct esb_nini_diag_info *out);
 #endif
 uint8_t esb_get_receiver_channel(void);         // Get current receiver RF channel (returns 0xFF if default)
 

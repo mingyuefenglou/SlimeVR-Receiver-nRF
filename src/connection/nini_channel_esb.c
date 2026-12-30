@@ -3,12 +3,99 @@
 #include "thread_priority.h"
 
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/sys/printk.h>
+#include <zephyr/sys/util.h>
 #include <errno.h>
+#include <string.h>
+
+LOG_MODULE_DECLARE(esb_event, LOG_LEVEL_INF);
 
 static struct nini_channel channel;
 static K_MUTEX_DEFINE(channel_lock);
 static K_SEM_DEFINE(channel_started, 0, 1);
 static uint32_t channel_generation;
+static int last_begin_err;
+static struct esb_nini_reject_info last_begin_reject;
+static int last_rollback_err;
+static int last_commit_errno;
+static int64_t last_rollback_log_ms;
+static uint32_t last_rollback_log_bits;
+
+struct nini_terminal_report {
+	bool needed;
+	enum nini_channel_state state;
+	enum nini_channel_result result;
+	enum nini_channel_result root;
+	uint8_t cancel_origin;
+	uint32_t generation;
+	uint8_t kind;
+	uint8_t target;
+	int64_t dur_ms;
+};
+
+struct nini_after_result {
+	bool cancel;
+	uint32_t cancel_gen;
+	bool terminal;
+	struct nini_terminal_report rep;
+};
+
+/* 调用方持 channel_lock。只在状态从活动态落到终态（IDLE/RADIO_FAULT）时置 needed。 */
+static void fill_terminal_locked(struct nini_channel *ch, int64_t now,
+				 struct nini_terminal_report *rep, bool reset)
+{
+	if (reset) {
+		memset(rep, 0, sizeof(*rep));
+	}
+	rep->needed = true;
+	rep->state = ch->state;
+	rep->result = ch->last_result;
+	rep->root = ch->root_result;
+	rep->cancel_origin = ch->cancel_origin;
+	rep->generation = ch->active.generation;
+	rep->kind = ch->active.kind;
+	rep->target = ch->active.resolved_target;
+	int64_t base = ch->committed_at_ms > 0 ? ch->committed_at_ms : ch->announced_at_ms;
+	rep->dur_ms = base > 0 && now >= base ? now - base : 0;
+}
+
+/* 锁外打印：每次事务回到终态只输出一条 NINI result。 */
+static void nini_report_terminal(const struct nini_terminal_report *rep)
+{
+	if (!rep->needed) {
+		return;
+	}
+	uint8_t home = esb_rf_channel_resolve(esb_get_receiver_channel());
+	const char *result_name = nini_channel_result_name(rep->result);
+	const char *root_name = nini_channel_result_name(rep->root);
+	const char *cancel_name = nini_channel_cancel_origin_name(
+		(enum nini_channel_cancel_origin)rep->cancel_origin);
+	printk("NINI result: state=%s result=%s root=%s cancel=%s gen=%u kind=%u home=%u target=%u dur_ms=%lld\n",
+	       nini_channel_state_name(rep->state), result_name, root_name, cancel_name,
+	       rep->generation, rep->kind, home, rep->target,
+	       (long long)rep->dur_ms);
+	const bool success = rep->result == NINI_CHANNEL_RESULT_POSTCHECK_PASSED
+		|| rep->result == NINI_CHANNEL_RESULT_ROLLBACK_RECOVERED
+		|| rep->result == NINI_CHANNEL_RESULT_APPLIED_NO_PEERS;
+	if (success) {
+		LOG_INF("NINI result: result=%s root=%s gen=%u home=%u target=%u",
+			result_name, root_name, rep->generation, home, rep->target);
+	} else {
+		LOG_WRN("NINI result: state=%s result=%s root=%s cancel=%s gen=%u",
+			nini_channel_state_name(rep->state), result_name, root_name,
+			cancel_name, rep->generation);
+	}
+}
+
+/* 软互斥闸与纯状态同步：短锁读 is_active，锁外写 atomic。 */
+static void sync_hold(void)
+{
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	bool hold = nini_channel_is_active(&channel);
+	k_mutex_unlock(&channel_lock);
+	esb_nini_set_migration_hold(hold);
+}
 
 static void nini_channel_commit(const struct esb_nini_migration_result *result)
 {
@@ -21,107 +108,261 @@ static void nini_channel_commit(const struct esb_nini_migration_result *result)
 		.expected_home = result->expected_home,
 		.resolved_target = result->resolved_target,
 		.actual_home = result->actual_home,
+		.outcome = result->outcome,
 		.commit_errno = result->commit_errno,
 		.committed_at_ms = result->committed_at_ms,
 		.radio_fault = result->radio_fault,
 	};
+	int64_t now = k_uptime_get();
+	struct nini_terminal_report rep;
+	rep.needed = false;
 	k_mutex_lock(&channel_lock, K_FOREVER);
-	nini_channel_on_commit(&channel, &commit);
+	enum nini_channel_state prev_state = channel.state;
+	bool accepted = nini_channel_on_commit(&channel, &commit, now);
+	if (accepted) {
+		last_commit_errno = commit.commit_errno;
+	}
+	if (prev_state != NINI_CHANNEL_IDLE && prev_state != NINI_CHANNEL_RADIO_FAULT
+	    && (channel.state == NINI_CHANNEL_IDLE
+		|| channel.state == NINI_CHANNEL_RADIO_FAULT)) {
+		fill_terminal_locked(&channel, now, &rep, true);
+	}
+	k_mutex_unlock(&channel_lock);
+	if (!accepted) {
+		LOG_WRN("nini: ignored stale commit gen=%u kind=%u outcome=%u err=%d state=%u",
+			commit.generation, (unsigned)commit.kind, (unsigned)commit.outcome,
+			commit.commit_errno, (unsigned)prev_state);
+		return;
+	}
+	sync_hold();
+	nini_report_terminal(&rep);
+}
+
+/* 调用方不持 channel_lock。采一份一致的纯快照（含 roster revision 与硬件 fault）。 */
+static void sample_pure_snapshot(struct nini_channel_snapshot *dst)
+{
+	struct esb_auto_loss_snapshot esb_s;
+	esb_get_auto_loss_snapshot(&esb_s);
+	memset(dst, 0, sizeof(*dst));
+	for (unsigned i = 0; i < 16; i++) {
+		dst->received[i] = esb_s.tracker[i].received;
+		dst->gaps[i] = esb_s.tracker[i].gaps;
+	}
+	dst->active_mask = esb_s.active_mask;
+	dst->ready_mask = esb_s.ready_mask;
+	dst->reset_epoch = esb_s.reset_epoch;
+	dst->layout_epoch = esb_s.layout_epoch;
+	dst->home = esb_s.home;
+	dst->cap_pending = esb_s.cap_pending;
+	dst->eligible = esb_s.eligible;
+	dst->roster_revision = esb_nini_roster_revision();
+	dst->radio_fault = esb_nini_radio_fault();
+}
+
+/* ESB 请求返回后的统一收口：同代登记确认、off 补偿 cancel、admission_failed、
+ * 终态边沿捕获。不打印（打印由调用者一次性完成）。 */
+static void nini_after_request_result(uint32_t generation, int err,
+				      const struct esb_nini_reject_info *rej,
+				      struct nini_after_result *out)
+{
+	memset(out, 0, sizeof(*out));
+	int64_t now = k_uptime_get();
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	enum nini_channel_state prev_state = channel.state;
+	bool same_gen = channel.active.generation == generation;
+	bool forward = same_gen && channel.active.kind == NINI_CHANNEL_FORWARD;
+	if (err == 0) {
+		if (same_gen && !channel.esb_registered
+		    && (channel.state == NINI_CHANNEL_ANNOUNCE
+			|| channel.state == NINI_CHANNEL_ROLLBACK_ANNOUNCE
+			|| channel.state == NINI_CHANNEL_CANCELLING)) {
+			nini_channel_esb_registered(&channel, generation, now);
+		}
+		if (same_gen
+		    && (channel.cancel_requested
+			|| channel.state == NINI_CHANNEL_CANCELLING)) {
+			out->cancel = true;
+			out->cancel_gen = generation;
+		}
+	} else if (forward) {
+		last_begin_err = err;
+		if (rej) {
+			last_begin_reject = *rej;
+		} else {
+			memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+		}
+		nini_channel_admission_failed(&channel, generation);
+	} else if (same_gen && channel.active.kind == NINI_CHANNEL_ROLLBACK) {
+		last_rollback_err = err;
+	}
+	if (prev_state != NINI_CHANNEL_IDLE && prev_state != NINI_CHANNEL_RADIO_FAULT
+	    && (channel.state == NINI_CHANNEL_IDLE
+		|| channel.state == NINI_CHANNEL_RADIO_FAULT)) {
+		fill_terminal_locked(&channel, now, &out->rep, true);
+		out->terminal = true;
+	}
 	k_mutex_unlock(&channel_lock);
 }
 
-static int snapshot_to_channel(struct esb_auto_loss_snapshot *snapshot, uint8_t *home,
-			       uint32_t *required_mask)
+static void nini_build_adapter_reject(struct esb_nini_reject_info *rej, uint8_t stage,
+				      int err, uint32_t bits,
+				      const struct esb_nini_diag_info *diag)
 {
-	esb_get_auto_loss_snapshot(snapshot);
-	*home = snapshot->home;
-	*required_mask = snapshot->active_mask & 0xffff;
-	if (!snapshot->eligible || snapshot->cap_pending) {
-		return -EBUSY;
+	memset(rej, 0, sizeof(*rej));
+	rej->stage = stage;
+	rej->start_err = err;
+	rej->reason_bits = bits;
+	if (diag) {
+		rej->home = diag->home;
+		rej->active_mask = diag->active_mask;
+		rej->ready_mask = diag->ready_mask;
+		rej->desired_mask = diag->desired_mask;
+		rej->pending_join_mask = diag->pending_join_mask;
+		rej->pending_leave_mask = diag->pending_leave_mask;
+		rej->cap_level = diag->cap_level;
+		rej->published_cap_level = diag->published_cap_level;
 	}
-	return 0;
 }
 
-static int begin_migration(uint8_t origin, uint8_t command, uint8_t encoded,
-			   uint8_t resolved_target)
+static int begin_migration(uint8_t origin, bool clear, uint8_t channel_number,
+			   const char *src)
 {
-	struct esb_auto_loss_snapshot snapshot;
-	uint8_t expected_home;
-	uint32_t required_mask;
-	int err = snapshot_to_channel(&snapshot, &expected_home, &required_mask);
-	if (err) {
-		return err;
+	const uint8_t default_home = CONFIG_RADIO_RF_CHANNEL;
+	struct esb_nini_diag_info diag0;
+	esb_nini_get_diag_info(&diag0);
+
+	if (!clear && channel_number > 100) {
+		struct esb_nini_reject_info rej;
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_PARAM, -EINVAL,
+					  ESB_NINI_R_BAD_PARAM, &diag0);
+		k_mutex_lock(&channel_lock, K_FOREVER);
+		last_begin_err = -EINVAL;
+		last_begin_reject = rej;
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
+		}
+		k_mutex_unlock(&channel_lock);
+		nini_channel_esb_print_reject(src, -EINVAL, &rej);
+		return -EINVAL;
 	}
 
+	const uint32_t required_mask = diag0.active_mask & 0xffffu;
+	const uint32_t roster_now = esb_nini_roster_revision();
+	const uint8_t old_stored_now = esb_get_receiver_channel_stored();
+
+	struct nini_channel_quad quad;
+	if (clear) {
+		quad = nini_quad_clear(default_home);
+	} else {
+		quad = nini_quad_set(channel_number, default_home);
+	}
+
+	uint32_t generation;
+	struct nini_channel_request request;
+	int err;
 	k_mutex_lock(&channel_lock, K_FOREVER);
 	if (nini_channel_is_active(&channel)) {
+		struct esb_nini_reject_info rej;
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
+					  ESB_NINI_R_STATE_ACTIVE, &diag0);
+		last_begin_err = -EBUSY;
+		last_begin_reject = rej;
 		k_mutex_unlock(&channel_lock);
+		nini_channel_esb_print_reject(src, -EBUSY, &rej);
+		return -EBUSY;
+	}
+	if (origin == NINI_CHANNEL_TEST && required_mask == 0) {
+		struct esb_nini_reject_info rej;
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
+					  ESB_NINI_R_NO_ACTIVE_PEERS, &diag0);
+		last_begin_err = -EBUSY;
+		last_begin_reject = rej;
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
+		}
+		k_mutex_unlock(&channel_lock);
+		nini_channel_esb_print_reject(src, -EBUSY, &rej);
 		return -EBUSY;
 	}
 	if (channel_generation <= channel.active.generation) {
 		channel_generation = channel.active.generation;
 	}
-	struct nini_channel_request request = {
-		.generation = ++channel_generation,
-		.roster_revision = esb_nini_roster_revision(),
-		.announce_mask = 0xffff,
+	generation = ++channel_generation;
+	request = (struct nini_channel_request){
+		.generation = generation,
+		.roster_revision = roster_now,
 		.required_mask = required_mask,
-		.command = command,
-		.encoded_target = encoded,
-		.expected_home = expected_home,
-		.resolved_target = resolved_target,
-		.old_encoded = esb_get_receiver_channel(),
+		.command = quad.command,
+		.encoded_target = quad.encoded_target,
+		.wire_channel = quad.wire_channel,
+		.expected_home = diag0.home,
+		.resolved_target = quad.resolved_target,
+		.old_stored = old_stored_now,
+		.default_home = default_home,
 		.kind = NINI_CHANNEL_FORWARD,
 		.origin = origin,
 	};
+	last_begin_err = 0;
+	memset(&last_begin_reject, 0, sizeof(last_begin_reject));
 	err = nini_channel_begin(&channel, &request, k_uptime_get());
-	if (!err) {
-		struct esb_nini_migration_request esb_request = {
-			.generation = request.generation,
-			.roster_revision = request.roster_revision,
-			.required_mask = required_mask,
-			.command = command,
-			.encoded_target = encoded,
-			.expected_home = expected_home,
-			.resolved_target = resolved_target,
-			.origin = origin,
-			.kind = NINI_CHANNEL_FORWARD,
-		};
-		/* Keep state reserved until ESB has accepted the pending transaction;
-		 * an off racing this registration must not be lost before cancel. */
-		err = esb_nini_channel_request(&esb_request);
-		if (err) {
-			nini_channel_admission_failed(&channel, request.generation);
+	if (err != 0) {
+		struct esb_nini_reject_info rej;
+		uint32_t bits = err == -EINVAL ? ESB_NINI_R_BAD_TUPLE
+					       : ESB_NINI_R_STATE_ACTIVE;
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_PARAM, err, bits,
+					  &diag0);
+		last_begin_err = err;
+		last_begin_reject = rej;
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
 		}
+		k_mutex_unlock(&channel_lock);
+		nini_channel_esb_print_reject(src, err, &rej);
+		return err;
 	}
 	k_mutex_unlock(&channel_lock);
+	sync_hold();
+
+	struct esb_nini_migration_request esb_req = {
+		.generation = request.generation,
+		.roster_revision = esb_nini_roster_revision(),
+		.required_mask = request.required_mask,
+		.kind = NINI_CHANNEL_FORWARD,
+		.origin = origin,
+		.command = (enum nini_channel_command)request.command,
+		.encoded_target = request.encoded_target,
+		.expected_home = request.expected_home,
+		.resolved_target = request.resolved_target,
+	};
+	struct esb_nini_reject_info rej;
+	memset(&rej, 0, sizeof(rej));
+	err = esb_nini_channel_request(&esb_req, &rej);
+	struct nini_after_result after;
+	nini_after_request_result(generation, err, &rej, &after);
+	if (after.cancel) {
+		if (!esb_nini_channel_cancel(after.cancel_gen)) {
+			LOG_WRN("nini: cancel gen=%u not pending after register",
+				after.cancel_gen);
+		}
+	}
+	sync_hold();
+	if (err != 0) {
+		nini_channel_esb_print_reject(src, err, &rej);
+	}
+	if (after.terminal) {
+		nini_report_terminal(&after.rep);
+	}
 	return err;
 }
 
 int nini_channel_esb_manual(uint8_t channel_number, bool clear)
 {
-	if (!clear && channel_number > 100) {
-		return -EINVAL;
-	}
-	uint8_t encoded = clear ? ESB_RF_CHANNEL_DEFAULT : esb_rf_channel_encode(channel_number);
-	uint8_t resolved = clear ? esb_rf_channel_resolve(esb_rf_channel_decode(ESB_RF_CHANNEL_DEFAULT))
-				  : channel_number;
-	return begin_migration(NINI_CHANNEL_MANUAL,
-			       clear ? NINI_CHANNEL_CLEAR : NINI_CHANNEL_SET,
-			       encoded, resolved);
+	return begin_migration(NINI_CHANNEL_MANUAL, clear, channel_number, "manual");
 }
 
 int nini_channel_esb_test(uint8_t channel_number, bool clear)
 {
-	if (!clear && channel_number > 100) {
-		return -EINVAL;
-	}
-	uint8_t encoded = clear ? ESB_RF_CHANNEL_DEFAULT : esb_rf_channel_encode(channel_number);
-	uint8_t resolved = clear ? esb_rf_channel_resolve(esb_rf_channel_decode(ESB_RF_CHANNEL_DEFAULT))
-				  : channel_number;
-	return begin_migration(NINI_CHANNEL_TEST,
-			       clear ? NINI_CHANNEL_CLEAR : NINI_CHANNEL_SET,
-			       encoded, resolved);
+	return begin_migration(NINI_CHANNEL_TEST, clear, channel_number, "test");
 }
 
 int nini_channel_esb_on(void)
@@ -132,14 +373,31 @@ int nini_channel_esb_on(void)
 
 void nini_channel_esb_off(void)
 {
+	struct nini_terminal_report rep;
+	rep.needed = false;
 	bool cancel_esb = false;
 	uint32_t generation = 0;
+	enum nini_channel_state prev_state;
+	int64_t now = k_uptime_get();
 	k_mutex_lock(&channel_lock, K_FOREVER);
-	cancel_esb = nini_channel_cancel(&channel, k_uptime_get());
+	prev_state = channel.state;
+	cancel_esb = nini_channel_cancel_ex(&channel, now, NINI_CHANNEL_CANCEL_USER_OFF);
 	generation = channel.active.generation;
+	if (prev_state != NINI_CHANNEL_IDLE && prev_state != NINI_CHANNEL_RADIO_FAULT
+	    && (channel.state == NINI_CHANNEL_IDLE
+		|| channel.state == NINI_CHANNEL_RADIO_FAULT)) {
+		fill_terminal_locked(&channel, now, &rep, true);
+	}
 	k_mutex_unlock(&channel_lock);
 	if (cancel_esb) {
-		(void)esb_nini_channel_cancel(generation);
+		if (!esb_nini_channel_cancel(generation)) {
+			LOG_WRN("nini: off cancel gen=%u not pending (race)", generation);
+		}
+	}
+	sync_hold();
+	nini_report_terminal(&rep);
+	if (prev_state == NINI_CHANNEL_RADIO_FAULT) {
+		LOG_WRN("nini: software RADIO_FAULT cleared to IDLE (hw fault may still refuse radio ops)");
 	}
 }
 
@@ -153,88 +411,219 @@ bool nini_channel_esb_is_active(void)
 
 struct nini_channel_status nini_channel_esb_status(void)
 {
-	struct nini_channel_status status;
+	struct nini_channel_status st;
+	memset(&st, 0, sizeof(st));
+	struct esb_nini_diag_info diag;
+	esb_nini_get_diag_info(&diag);
+	uint32_t hw = 0xFFU;
+	if (esb_get_rf_channel(&hw) != 0) {
+		hw = 0xFFU;
+	}
+	uint8_t stored = esb_get_receiver_channel_stored();
+	int64_t now = k_uptime_get();
 	k_mutex_lock(&channel_lock, K_FOREVER);
-	status.state = channel.state;
-	status.result = channel.last_result;
-	status.active = channel.active;
-	status.announced_at_ms = channel.announced_at_ms;
-	status.committed_at_ms = channel.committed_at_ms;
-	status.recovered_at_ms = channel.recovered_at_ms;
-	status.recovered_mask = channel.recovered_mask;
-	status.postcheck_count = channel.postcheck_count;
-	status.cancel_requested = channel.cancel_requested;
-	status.latched_auto = channel.latched_auto;
+	st.state = channel.state;
+	st.result = channel.last_result;
+	st.root_result = channel.root_result;
+	st.cancel_origin = channel.cancel_origin;
+	st.active = channel.active;
+	st.announced_at_ms = channel.announced_at_ms;
+	st.committed_at_ms = channel.committed_at_ms;
+	st.recovered_at_ms = channel.recovered_at_ms;
+	st.state_since_ms = channel.state_since_ms;
+	st.recovered_mask = channel.recovered_mask;
+	st.commit_reset_epoch = channel.commit_reset_epoch;
+	st.commit_layout_epoch = channel.commit_layout_epoch;
+	st.commit_roster_revision = channel.commit_roster_revision;
+	st.postcheck_count = channel.postcheck_count;
+	st.cancel_requested = channel.cancel_requested;
+	st.latched_auto = channel.latched_auto;
+	st.esb_registered = channel.esb_registered;
+	st.last_observed_home = channel.last_observed_home;
+	st.postcheck_invalid_ms = channel.postcheck_invalid_ms;
+	st.rollback_attempts = channel.rollback_start_attempts;
+	st.last_begin_err = last_begin_err;
+	st.last_rollback_err = last_rollback_err;
+	st.last_commit_errno = last_commit_errno;
+	st.last_begin_reject = last_begin_reject;
 	k_mutex_unlock(&channel_lock);
-	return status;
+	st.now_ms = now;
+	st.diag = diag;
+	st.hw_rf = (uint8_t)hw;
+	st.stored_rf = stored;
+	return st;
 }
 
-static int channel_step(void)
+void nini_channel_esb_print_reject(const char *src, int err,
+				   const struct esb_nini_reject_info *rej)
 {
-	if (esb_nini_migration_business_active()) {
-		/* OTA/raw/pairing/relay/radio-fault own recovery. Cancel pending
-		 * work or mark a committed migration unverified; never leave a
-		 * delayed rollback to reclaim the radio later. */
-		nini_channel_esb_off();
+	if (!rej) {
+		return;
 	}
-	struct nini_channel_snapshot snapshot = {0};
-	struct esb_auto_loss_snapshot esb_snapshot;
+	static const struct {
+		uint32_t bit;
+		const char *name;
+	} tags[] = {
+		{ESB_NINI_R_BAD_PARAM, "BAD_PARAM"},
+		{ESB_NINI_R_BAD_TUPLE, "BAD_TUPLE"},
+		{ESB_NINI_R_RADIO_FAULT, "RADIO_FAULT"},
+		{ESB_NINI_R_STARTUP, "STARTUP"},
+		{ESB_NINI_R_RADIO_OP_BUSY, "RADIO_OP_BUSY"},
+		{ESB_NINI_R_MIGRATION_HOLD, "MIGRATION_HOLD"},
+		{ESB_NINI_R_PAIRING, "PAIRING"},
+		{ESB_NINI_R_OTA_RAW, "OTA_RAW"},
+		{ESB_NINI_R_TEST_ALL, "TEST_ALL"},
+		{ESB_NINI_R_CAP_PENDING, "CAP_PENDING"},
+		{ESB_NINI_R_HOME_MISMATCH, "HOME_MISMATCH"},
+		{ESB_NINI_R_ROSTER_CHANGED, "ROSTER_CHANGED"},
+		{ESB_NINI_R_MASK_TRANSIENT, "MASK_TRANSIENT"},
+		{ESB_NINI_R_NO_ACTIVE_PEERS, "NO_ACTIVE_PEERS"},
+		{ESB_NINI_R_RELAY_GUARD, "RELAY_GUARD"},
+		{ESB_NINI_R_STATE_ACTIVE, "STATE_ACTIVE"},
+		{ESB_NINI_R_AUTO_LIMIT, "AUTO_LIMIT"},
+		{ESB_NINI_R_START_REFUSED, "START_REFUSED"},
+		{ESB_NINI_R_INELIGIBLE, "INELIGIBLE"},
+	};
+	const char *source = src ? src : "?";
+	printk("NINI reject: src=%s err=%d stage=%u bits=0x%05lx\n", source, err,
+	       (unsigned)rej->stage, (unsigned long)rej->reason_bits);
+	printk(" reasons:");
+	for (size_t i = 0; i < ARRAY_SIZE(tags); i++) {
+		if (rej->reason_bits & tags[i].bit) {
+			printk(" %s", tags[i].name);
+		}
+	}
+	printk("\n");
+	printk(" home=%u cap=%u/%u op_busy=%u relay=%u pair=%u\n", rej->home,
+	       rej->cap_level, rej->published_cap_level, rej->radio_op_busy,
+	       rej->relay_busy, rej->pairing);
+	printk(" masks active=%04x desired=%04x ready=%04x pj=%04x pl=%04x\n",
+	       rej->active_mask, rej->desired_mask, rej->ready_mask,
+	       rej->pending_join_mask, rej->pending_leave_mask);
+	if (rej->reason_bits & ESB_NINI_R_TEST_ALL) {
+		printk(" hint: run 'send all test off' first\n");
+	}
+	if (rej->reason_bits & ESB_NINI_R_STATE_ACTIVE) {
+		printk(" hint: query 'channelauto status', wait or run 'channelauto off'\n");
+	}
+	LOG_WRN("NINI reject: src=%s err=%d stage=%u bits=0x%05lx", source, err,
+		(unsigned)rej->stage, (unsigned long)rej->reason_bits);
+}
+
+static bool nini_rollback_log_due(uint32_t bits)
+{
+	int64_t now = k_uptime_get();
+	if (now - last_rollback_log_ms < 1000 && bits == last_rollback_log_bits) {
+		return false;
+	}
+	last_rollback_log_ms = now;
+	last_rollback_log_bits = bits;
+	return true;
+}
+
+/* 固定 100ms tick：锁外采现场→短锁纯 tick/取消/记录→锁外 ESB 请求与 rebase。 */
+static void channel_step(void)
+{
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	enum nini_channel_state st0 = channel.state;
+	k_mutex_unlock(&channel_lock);
+
+	struct nini_channel_snapshot snap;
+	struct nini_channel_snapshot *snap_ptr = NULL;
+	if (st0 == NINI_CHANNEL_RECOVER || st0 == NINI_CHANNEL_ROLLBACK_RECOVER
+	    || st0 == NINI_CHANNEL_POSTCHECK) {
+		sample_pure_snapshot(&snap);
+		snap_ptr = &snap;
+	}
+	bool business = esb_nini_migration_business_active();
+	bool fault_hw = esb_nini_radio_fault();
+
+	bool cancel_biz = false;
+	uint32_t biz_cancel_gen = 0;
+	bool cancel_wd = false;
+	uint32_t wd_gen = 0;
+	bool do_rollback = false;
+	struct nini_channel_request action_req;
+	struct nini_terminal_report rep;
+	rep.needed = false;
 	enum nini_channel_action action = NINI_CHANNEL_ACTION_NONE;
-	struct nini_channel_request rollback;
-	int delay = 100;
+	int64_t now = k_uptime_get();
 
 	k_mutex_lock(&channel_lock, K_FOREVER);
-	if (channel.state == NINI_CHANNEL_IDLE
-	    || channel.state == NINI_CHANNEL_CANCELLING
-	    || channel.state == NINI_CHANNEL_RADIO_FAULT) {
-		k_mutex_unlock(&channel_lock);
-		return 100;
-	}
-	if (channel.state == NINI_CHANNEL_RECOVER
-	    || channel.state == NINI_CHANNEL_ROLLBACK_RECOVER
-	    || channel.state == NINI_CHANNEL_POSTCHECK) {
-		esb_get_auto_loss_snapshot(&esb_snapshot);
-		for (unsigned i = 0; i < 16; i++) {
-			snapshot.received[i] = esb_snapshot.tracker[i].received;
-			snapshot.gaps[i] = esb_snapshot.tracker[i].gaps;
+	enum nini_channel_state prev_state = channel.state;
+	if (fault_hw && nini_channel_is_active(&channel)) {
+		nini_channel_radio_fault(&channel);
+	} else if (business && nini_channel_is_active(&channel)) {
+		if (nini_channel_cancel_ex(&channel, now, NINI_CHANNEL_CANCEL_BUSINESS)) {
+			cancel_biz = true;
+			biz_cancel_gen = channel.active.generation;
 		}
-		snapshot.active_mask = esb_snapshot.active_mask;
-		snapshot.ready_mask = esb_snapshot.ready_mask;
-		snapshot.reset_epoch = esb_snapshot.reset_epoch;
-		snapshot.layout_epoch = esb_snapshot.layout_epoch;
-		snapshot.home = esb_snapshot.home;
-		snapshot.cap_pending = esb_snapshot.cap_pending;
-		snapshot.eligible = esb_snapshot.eligible;
-		action = nini_channel_tick(&channel, &snapshot, k_uptime_get());
-		if (channel.state == NINI_CHANNEL_POSTCHECK && !channel.postcheck_need_baseline) {
-			delay = 1000;
-		}
-	} else {
-		action = nini_channel_tick(&channel, NULL, k_uptime_get());
 	}
+	action = nini_channel_tick(&channel, snap_ptr, now);
 	if (action == NINI_CHANNEL_ACTION_ROLLBACK) {
-		rollback = channel.active;
-		struct esb_nini_migration_request request = {
-			.generation = rollback.generation,
-			.roster_revision = rollback.roster_revision,
-			.required_mask = rollback.required_mask,
-			.command = rollback.command,
-			.encoded_target = rollback.encoded_target,
-			.expected_home = rollback.expected_home,
-			.resolved_target = rollback.resolved_target,
-			.origin = rollback.origin,
-			.kind = rollback.kind,
-		};
-		if (esb_nini_channel_request(&request)) {
-			nini_channel_admission_failed(&channel, rollback.generation);
-		}
+		do_rollback = true;
+		action_req = channel.active;
+	} else if (action == NINI_CHANNEL_ACTION_CANCEL_ESB) {
+		cancel_wd = true;
+		wd_gen = channel.active.generation;
+	}
+	if (prev_state != NINI_CHANNEL_IDLE && prev_state != NINI_CHANNEL_RADIO_FAULT
+	    && (channel.state == NINI_CHANNEL_IDLE
+		|| channel.state == NINI_CHANNEL_RADIO_FAULT)) {
+		fill_terminal_locked(&channel, now, &rep, true);
 	}
 	k_mutex_unlock(&channel_lock);
 
-	if (action == NINI_CHANNEL_ACTION_REBASE) {
-		esb_auto_loss_rebase(&esb_snapshot);
+	if (cancel_biz) {
+		if (!esb_nini_channel_cancel(biz_cancel_gen)) {
+			LOG_WRN("nini: business cancel gen=%u not pending", biz_cancel_gen);
+		}
 	}
-	return delay;
+	if (cancel_wd) {
+		if (!esb_nini_channel_cancel(wd_gen)) {
+			LOG_WRN("nini: watchdog cancel gen=%u not pending", wd_gen);
+		}
+	}
+	if (do_rollback && !business) {
+		uint8_t home_now = esb_rf_channel_resolve(esb_get_receiver_channel());
+		if (home_now <= 100) {
+			struct esb_nini_migration_request esb_req = {
+				.generation = action_req.generation,
+				.roster_revision = esb_nini_roster_revision(),
+				.required_mask = action_req.required_mask,
+				.kind = NINI_CHANNEL_ROLLBACK,
+				.origin = action_req.origin,
+				.command = (enum nini_channel_command)action_req.command,
+				.encoded_target = action_req.encoded_target,
+				.expected_home = home_now,
+				.resolved_target = action_req.resolved_target,
+			};
+			struct esb_nini_reject_info rej;
+			memset(&rej, 0, sizeof(rej));
+			int err = esb_nini_channel_request(&esb_req, &rej);
+			struct nini_after_result after;
+			nini_after_request_result(action_req.generation, err, &rej, &after);
+			if (after.cancel) {
+				if (!esb_nini_channel_cancel(after.cancel_gen)) {
+					LOG_WRN("nini: rollback cancel gen=%u not pending",
+						after.cancel_gen);
+				}
+			}
+			if (err != 0 && nini_rollback_log_due(rej.reason_bits)) {
+				LOG_WRN("nini: rollback req retry err=%d bits=0x%05lx",
+					err, (unsigned long)rej.reason_bits);
+			}
+			if (after.terminal) {
+				nini_report_terminal(&after.rep);
+			}
+		}
+	}
+	if (action == NINI_CHANNEL_ACTION_REBASE) {
+		struct esb_auto_loss_snapshot tmp;
+		esb_auto_loss_rebase(&tmp);
+	}
+	sync_hold();
+	nini_report_terminal(&rep);
 }
 
 static void channel_thread(void *a, void *b, void *c)
@@ -244,8 +633,8 @@ static void channel_thread(void *a, void *b, void *c)
 	ARG_UNUSED(c);
 	k_sem_take(&channel_started, K_FOREVER);
 	while (true) {
-		int delay = channel_step();
-		k_msleep(delay);
+		channel_step();
+		k_msleep(100);
 	}
 }
 K_THREAD_DEFINE(nini_channel_worker, 2048, channel_thread, NULL, NULL, NULL,
@@ -254,7 +643,13 @@ K_THREAD_DEFINE(nini_channel_worker, 2048, channel_thread, NULL, NULL, NULL,
 void nini_channel_esb_init(const uint8_t identity[6])
 {
 	ARG_UNUSED(identity);
+	k_mutex_lock(&channel_lock, K_FOREVER);
 	nini_channel_init(&channel);
+	last_begin_err = 0;
+	memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+	last_rollback_err = 0;
+	last_commit_errno = 0;
+	k_mutex_unlock(&channel_lock);
 	esb_set_nini_migration_result_cb(nini_channel_commit);
 	k_sem_give(&channel_started);
 }

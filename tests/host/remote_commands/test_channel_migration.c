@@ -2032,6 +2032,17 @@ int main(void) {
             assert(completed == 1);
         }
     }
+    /* SET with undecodable encoded (0xFF/0) refused before any pending; ch0(128) ok. */
+    reset(1);
+    assert(channel_change_begin(ESB_RF_CHANNEL_DEFAULT, ESB_PONG_FLAG_SET_CHANNEL, true, 22, 0)
+           == -EINVAL);
+    assert(!channel_change_pending && !radio_operation_busy && physical_channel == 22);
+    assert(channel_change_begin(0, ESB_PONG_FLAG_SET_CHANNEL, true, 22, 0) == -EINVAL);
+    assert(!channel_change_pending);
+    assert(channel_change_begin(ESB_RF_CHANNEL_ZERO_ENC, ESB_PONG_FLAG_SET_CHANNEL, true, 22, 0)
+           == 0);
+    deadline();
+    assert(succeeded && physical_channel == 0 && durable_channel == ESB_RF_CHANNEL_ZERO_ENC);
     /* Generic pending commands are neither consumed nor zero-channel corrupted. */
     reset(3);
     esb_send_remote_command_arg(0, 4, 77);
