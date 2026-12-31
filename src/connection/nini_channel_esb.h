@@ -44,6 +44,11 @@ struct nini_channel_status {
 	int last_rollback_err;
 	int last_commit_errno;
 	struct esb_nini_reject_info last_begin_reject;
+	/* 瞬态忙排队（最多 20s）状态：status 行展示用 */
+	bool deferred;
+	uint8_t defer_target;
+	int defer_last_err;
+	uint32_t defer_last_bits;
 	/* status 调用锁外采好现场一致快照 */
 	struct esb_nini_diag_info diag;
 	uint8_t hw_rf;

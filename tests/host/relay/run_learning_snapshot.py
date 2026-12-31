@@ -133,6 +133,9 @@ cadence=r'''
 #include "relay_coord.h"
 ''' + constants + r'''
 static struct relay_coord relay_coord;
+typedef int atomic_t;
+static inline int atomic_get(const atomic_t *p) { return *p; }
+static atomic_t nini_relay_auto_pause;
 static struct { uint32_t planned_power_down_mask; } relay_member_diag;
 static unsigned relay_profile=1, tdma_cap_level;
 static uint32_t relay_query_protected_mask=10;
@@ -166,7 +169,15 @@ void relay_coord_auto_update(struct relay_coord *c, uint16_t members, uint32_t n
 }
 #define IRQ_PROBE_BEGIN(name)
 #define IRQ_PROBE_END(name)
-#define relay_coord_set_enabled(c,e) ((c)->enabled=(e))
+static void fixture_relay_set_enabled(struct relay_coord *c, bool e)
+{
+	assert(locked);
+	c->enabled = e;
+	if (!e) {
+		c->auto_engaged = false;
+	}
+}
+#define relay_coord_set_enabled(c,e) fixture_relay_set_enabled((c),(e))
 #define relay_coord_fence_native(c,t) do { assert(locked && (c)==&relay_coord && (t)==(uint32_t)now_ms); fence_calls++; } while (0)
 #define relay_coord_tick(c,m,t) (proof_updates++)
 static void relay_learn_update(uint32_t now){assert(!locked && now==(uint32_t)now_ms);choice_updates=proof_updates;}
@@ -193,6 +204,17 @@ int main(void){
  /* Once cooldown expires, relay_coord re-enables with a fresh native fence. */
  now_ms=relay_ota_hold_until;event_mask=8;monitor_pass();
  assert(relay_coord.enabled && proof_updates==3 && policy_updates==3 && fence_calls==4);
+ /* NINI pause in AUTO: disables coordinator, stops tick/policy; repeated pause does not fence. */
+ nini_relay_auto_pause=1;relay_user_mode=RELAY_MODE_AUTO;monitor_pass();
+ assert(!relay_coord.enabled && proof_updates==3 && policy_updates==3 && fence_calls==4);
+ monitor_pass();
+ assert(!relay_coord.enabled && proof_updates==3 && policy_updates==3 && fence_calls==4);
+ /* Release pause: re-enable with one fence and resume normal updates. */
+ nini_relay_auto_pause=0;monitor_pass();
+ assert(relay_coord.enabled && fence_calls==5 && proof_updates==4 && policy_updates==4);
+ /* FORCE mode ignores the AUTO pause flag. */
+ relay_user_mode=RELAY_MODE_FORCE;nini_relay_auto_pause=1;monitor_pass();
+ assert(relay_coord.enabled && proof_updates==5 && policy_updates==5 && fence_calls==5);
  return 0;
 }
 '''

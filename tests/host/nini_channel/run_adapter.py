@@ -151,6 +151,8 @@ bool esb_nini_channel_cancel(uint32_t generation);
 uint32_t esb_nini_roster_revision(void);
 bool esb_nini_migration_business_active(void);
 void esb_nini_set_migration_hold(bool hold);
+void esb_nini_set_relay_auto_pause(bool pause);
+bool esb_nini_relay_force_active(void);
 bool esb_nini_radio_fault(void);
 uint8_t esb_nini_radio_startup_state(void);
 uint8_t esb_get_receiver_channel_stored(void);

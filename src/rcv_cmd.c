@@ -879,6 +879,9 @@ static int map_esb_channel_err(int err)
 	if (err == -EBUSY) {
 		return RCV_HID_ST_EBUSY;
 	}
+	if (err == -EAGAIN) {
+		return RCV_HID_ST_QUEUED;
+	}
 	return RCV_HID_ST_EINVAL;
 }
 

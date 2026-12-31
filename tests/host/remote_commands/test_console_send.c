@@ -298,6 +298,14 @@ static void test_send_failure_output(void)
     forced_status = RCV_HID_ST_EBUSY;
     console_handle_send("all", "sens", "1,2,3", NULL, NULL);
     assert(strstr(console_reply, "another all-target scan is in progress"));
+    /* QUEUED：NINI 排队等 relay/RF（≤20s），提示 Queued 而非失败 */
+    forced_status = RCV_HID_ST_QUEUED;
+    console_handle_send("all", "channel", "30", NULL, NULL);
+    assert(strstr(console_reply, "Queued") &&
+           !strstr(console_reply, "Channel change failed"));
+    console_handle_send("all", "clearchannel", NULL, NULL, NULL);
+    assert(strstr(console_reply, "Queued") &&
+           !strstr(console_reply, "Clear channel failed"));
     forced_status = 0;
 }
 

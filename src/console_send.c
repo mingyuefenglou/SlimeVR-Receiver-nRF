@@ -241,7 +241,10 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		}
 
 		uint8_t st = rcv_cmd_tracker_channel_all((uint8_t)channel);
-		if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
+		if (st == RCV_HID_ST_QUEUED) {
+			printk("Queued RF channel to %d for all active trackers and receiver (waiting up to 20s for relay/RF)\n",
+			       (int)channel);
+		} else if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
 			printk("Setting RF channel to %d for all active trackers and receiver\n", (int)channel);
 		} else {
 			printk("Channel change failed: status %u\n", st);
@@ -254,7 +257,9 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		}
 
 		uint8_t st = rcv_cmd_tracker_channel_clear_all();
-		if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
+		if (st == RCV_HID_ST_QUEUED) {
+			printk("Queued clear RF channel for all active trackers and receiver (waiting up to 20s for relay/RF)\n");
+		} else if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
 			printk("Clearing RF channel for all active trackers and receiver\n");
 		} else {
 			printk("Clear channel failed: status %u\n", st);

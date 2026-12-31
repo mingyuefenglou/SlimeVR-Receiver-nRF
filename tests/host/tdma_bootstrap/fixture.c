@@ -190,6 +190,7 @@ static void reset_fixture(uint8_t count, uint64_t time)
     collecting_single = collecting_batch = false;
     memset(&tdma_staged, 0, sizeof(tdma_staged));
     relay_user_mode = RELAY_MODE_AUTO;
+    atomic_set(&nini_relay_auto_pause, 0);
     relay_coord_set_enabled(&relay_coord, relay_user_mode != RELAY_MODE_OFF);
     unsigned int key = irq_lock();
     for (unsigned i = 0; i < MAX_TRACKERS; ++i) {
@@ -212,6 +213,7 @@ static void reset_fixture(uint8_t count, uint64_t time)
     tdma_membership_wake.count = wake_signals = 0;
     relay_control_wake.count = 0;
     esb_initialized = true;
+    tracker_roster_revision = 0;
     sync_hook = NULL; mutex_hook = NULL;
     loss_invalidations = membership_notifications = effective_updates = 0;
     last_notified_mask = 0; last_effective_slots = 0;
@@ -2591,9 +2593,57 @@ static void auto_requires_three_members_and_exits_on_drop(void)
 	puts("PASS auto minimum roster: rejects 1-2 members, enters at 3, and exits cleanly on 3->2 drop");
 }
 
+static void nini_relay_pause_layout_case(void)
+{
+	/* Positive control: AUTO engaged on clean native layout stages Profile 1. */
+	three_member_layout();
+	now_ms = 6000;
+	live3();
+	service();
+	relay_coord.enabled = true;
+	force_layout();
+	assert(!relay_profile && !tdma_staged.valid);
+	relay_coord.auto_engaged = true;
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	live3();
+	service();
+	assert(tdma_staged.valid && tdma_staged.p.profile == 1 && !relay_profile);
+
+	/* Same native layout + AUTO engaged but NINI pause set: no Profile 1 staging. */
+	three_member_layout();
+	now_ms = 6000;
+	live3();
+	service();
+	relay_coord.enabled = true;
+	force_layout();
+	assert(!relay_profile && !tdma_staged.valid);
+	atomic_set(&nini_relay_auto_pause, 1);
+	relay_coord.auto_engaged = true;
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	live3();
+	service();
+	assert(!relay_profile && !tdma_staged.valid);
+
+	/* FORCE ignores the AUTO pause flag and stages Profile 1. */
+	esb_relay_set_mode(RELAY_MODE_FORCE);
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	live3();
+	service();
+	assert(tdma_staged.valid && tdma_staged.p.profile == 1);
+	esb_relay_set_mode(RELAY_MODE_AUTO);
+	atomic_set(&nini_relay_auto_pause, 0);
+	tdma_staged.valid = false;
+	relay_coord_init(&relay_coord);
+	puts("PASS nini relay auto pause: AUTO recalc suppressed while paused; FORCE unaffected");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) {
+        if (!strcmp(argv[1], "nini-relay-auto-pause")) {
+            nini_relay_pause_layout_case();
+            return 0;
+        }
         if (!strcmp(argv[1], "relay-control-wake")) {
             immediate_relay_activation();
             automatic_profile_publication(false);
@@ -2637,6 +2687,7 @@ int main(int argc, char **argv)
 	immediate_relay_activation();
 	forced_native_exit_fences_auto();
 	auto_requires_three_members_and_exits_on_drop();
+	nini_relay_pause_layout_case();
 	automatic_profile_publication(false);
 	automatic_profile_publication(true);
 	automatic_reentry_continues_frames();

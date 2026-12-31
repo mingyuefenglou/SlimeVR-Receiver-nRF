@@ -30,6 +30,8 @@ FUNCTIONS = (
     'esb_nini_roster_revision',
     'esb_nini_migration_business_active',
     'esb_nini_set_migration_hold',
+    'esb_nini_set_relay_auto_pause',
+    'esb_nini_relay_force_active',
     'esb_nini_radio_fault',
     'esb_nini_radio_startup_state',
     'esb_get_receiver_channel_stored',
@@ -154,6 +156,7 @@ typedef void (*esb_nini_migration_result_cb_t)(const struct esb_nini_migration_r
 typedef void (*esb_channel_change_done_cb_t)(bool success);
 
 static atomic_t radio_operation_busy, radio_startup_state, nini_migration_hold;
+static atomic_t nini_relay_auto_pause;
 static atomic_t tdma_shadow_desired_mask, tdma_shadow_pending_join_mask;
 static atomic_t tdma_shadow_pending_leave_mask;
 static atomic_t test_all_state_valid, test_all_enabled;

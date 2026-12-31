@@ -200,7 +200,7 @@ production += "\n".join(control_function(name) for name in (
     "remote_hid_timeout_handler", "remote_hid_job_handler", "on_remote_confirm", "remote_hid_begin",
     "rcv_cmd_remote_flag_hid", "rcv_cmd_remote_sens_set_hid",
     "rcv_cmd_remote_sens_auto_hid", "rcv_cmd_remote_test_on_hid",
-    "rcv_cmd_remote_test_off_hid"))
+    "rcv_cmd_remote_test_off_hid", "map_esb_channel_err"))
 start = control.index("if (opcode == ESB_PONG_FLAG_SENS_SET)")
 end = control.index("} else if (opcode == ESB_PONG_FLAG_SENS_AUTO)", start)
 production += ("\nstatic uint8_t hid_sens_set(const uint8_t *buf, size_t args_len) {\n"

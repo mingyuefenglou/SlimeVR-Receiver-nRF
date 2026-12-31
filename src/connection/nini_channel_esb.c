@@ -22,6 +22,28 @@ static int last_commit_errno;
 static int64_t last_rollback_log_ms;
 static uint32_t last_rollback_log_bits;
 
+#define NINI_DEFER_TIMEOUT_MS 20000
+#define NINI_DEFER_RETRY_MS 400
+
+/* 瞬态忙（relay 布局切换/降级/roster 抖动等）时的排队请求：不占 FSM，
+ * 期间只暂停 relay AUTO 并持有迁移软闸；20s 未放行或遇到硬拒绝则终止。 */
+struct nini_defer_state {
+	bool active;
+	uint8_t origin;
+	bool clear;
+	uint8_t target;
+	const char *src;
+	int64_t started_ms;
+	int64_t next_attempt_ms;
+	int last_err;
+	struct esb_nini_reject_info last_rej;
+};
+static struct nini_defer_state nini_defer;
+
+#define NINI_DEFER_BITS (ESB_NINI_R_RELAY_GUARD | ESB_NINI_R_CAP_PENDING \
+	| ESB_NINI_R_RADIO_OP_BUSY | ESB_NINI_R_MASK_TRANSIENT \
+	| ESB_NINI_R_ROSTER_CHANGED | ESB_NINI_R_INELIGIBLE)
+
 struct nini_terminal_report {
 	bool needed;
 	enum nini_channel_state state;
@@ -39,6 +61,14 @@ struct nini_after_result {
 	uint32_t cancel_gen;
 	bool terminal;
 	struct nini_terminal_report rep;
+};
+
+struct nini_attempt {
+	bool skipped;
+	int err;
+	uint32_t generation;
+	struct esb_nini_reject_info rej;
+	struct nini_after_result after;
 };
 
 /* 调用方持 channel_lock。只在状态从活动态落到终态（IDLE/RADIO_FAULT）时置 needed。 */
@@ -88,13 +118,17 @@ static void nini_report_terminal(const struct nini_terminal_report *rep)
 	}
 }
 
-/* 软互斥闸与纯状态同步：短锁读 is_active，锁外写 atomic。 */
+/* 软互斥闸与纯状态同步：短锁读 is_active/defer，锁外写 atomic。
+ * 迁移进行或排队等待期间暂停 relay AUTO（不改用户模式）；释放期由 ESB
+ * 既有 native 4s 重入栅栏兜底。 */
 static void sync_hold(void)
 {
 	k_mutex_lock(&channel_lock, K_FOREVER);
 	bool hold = nini_channel_is_active(&channel);
+	bool pause = hold || nini_defer.active;
 	k_mutex_unlock(&channel_lock);
 	esb_nini_set_migration_hold(hold);
+	esb_nini_set_relay_auto_pause(pause);
 }
 
 static void nini_channel_commit(const struct esb_nini_migration_result *result)
@@ -224,32 +258,30 @@ static void nini_build_adapter_reject(struct esb_nini_reject_info *rej, uint8_t 
 	}
 }
 
-static int begin_migration(uint8_t origin, bool clear, uint8_t channel_number,
-			   const char *src)
+/* 锁外调用：判断本次 ESB 拒绝是否属于可排队的瞬态忙。 */
+static bool nini_defer_eligible(int err, const struct esb_nini_reject_info *rej)
+{
+	if (esb_nini_relay_force_active()) {
+		return false;
+	}
+	if ((err != -EBUSY && err != -EAGAIN) || !rej) {
+		return false;
+	}
+	uint32_t bits = rej->reason_bits;
+	return (bits & NINI_DEFER_BITS) != 0 && (bits & ~NINI_DEFER_BITS) == 0;
+}
+
+/* 单次前向迁移尝试：每次锁外重采现场，短锁建请求，锁外发 ESB 请求并收口。
+ * 不打印 reject/terminal；from_defer 时若排队已被取消返回 skipped。 */
+static int start_forward_try(uint8_t origin, bool clear, uint8_t channel_number,
+			     bool from_defer, struct nini_attempt *out)
 {
 	const uint8_t default_home = CONFIG_RADIO_RF_CHANNEL;
-	struct esb_nini_diag_info diag0;
-	esb_nini_get_diag_info(&diag0);
-
-	if (!clear && channel_number > 100) {
-		struct esb_nini_reject_info rej;
-		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_PARAM, -EINVAL,
-					  ESB_NINI_R_BAD_PARAM, &diag0);
-		k_mutex_lock(&channel_lock, K_FOREVER);
-		last_begin_err = -EINVAL;
-		last_begin_reject = rej;
-		if (channel.state == NINI_CHANNEL_IDLE) {
-			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
-		}
-		k_mutex_unlock(&channel_lock);
-		nini_channel_esb_print_reject(src, -EINVAL, &rej);
-		return -EINVAL;
-	}
-
-	const uint32_t required_mask = diag0.active_mask & 0xffffu;
+	struct esb_nini_diag_info diag;
+	esb_nini_get_diag_info(&diag);
+	const uint32_t required_mask = diag.active_mask & 0xffffu;
 	const uint32_t roster_now = esb_nini_roster_revision();
 	const uint8_t old_stored_now = esb_get_receiver_channel_stored();
-
 	struct nini_channel_quad quad;
 	if (clear) {
 		quad = nini_quad_clear(default_home);
@@ -257,31 +289,36 @@ static int begin_migration(uint8_t origin, bool clear, uint8_t channel_number,
 		quad = nini_quad_set(channel_number, default_home);
 	}
 
+	memset(out, 0, sizeof(*out));
 	uint32_t generation;
 	struct nini_channel_request request;
 	int err;
 	k_mutex_lock(&channel_lock, K_FOREVER);
-	if (nini_channel_is_active(&channel)) {
-		struct esb_nini_reject_info rej;
-		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
-					  ESB_NINI_R_STATE_ACTIVE, &diag0);
-		last_begin_err = -EBUSY;
-		last_begin_reject = rej;
+	if (from_defer && !nini_defer.active) {
+		out->skipped = true;
+		out->err = -ECANCELED;
 		k_mutex_unlock(&channel_lock);
-		nini_channel_esb_print_reject(src, -EBUSY, &rej);
+		return -ECANCELED;
+	}
+	if (nini_channel_is_active(&channel)) {
+		nini_build_adapter_reject(&out->rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
+					  ESB_NINI_R_STATE_ACTIVE, &diag);
+		last_begin_err = -EBUSY;
+		last_begin_reject = out->rej;
+		out->err = -EBUSY;
+		k_mutex_unlock(&channel_lock);
 		return -EBUSY;
 	}
 	if (origin == NINI_CHANNEL_TEST && required_mask == 0) {
-		struct esb_nini_reject_info rej;
-		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
-					  ESB_NINI_R_NO_ACTIVE_PEERS, &diag0);
+		nini_build_adapter_reject(&out->rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
+					  ESB_NINI_R_NO_ACTIVE_PEERS, &diag);
 		last_begin_err = -EBUSY;
-		last_begin_reject = rej;
+		last_begin_reject = out->rej;
 		if (channel.state == NINI_CHANNEL_IDLE) {
 			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
 		}
+		out->err = -EBUSY;
 		k_mutex_unlock(&channel_lock);
-		nini_channel_esb_print_reject(src, -EBUSY, &rej);
 		return -EBUSY;
 	}
 	if (channel_generation <= channel.active.generation) {
@@ -295,7 +332,7 @@ static int begin_migration(uint8_t origin, bool clear, uint8_t channel_number,
 		.command = quad.command,
 		.encoded_target = quad.encoded_target,
 		.wire_channel = quad.wire_channel,
-		.expected_home = diag0.home,
+		.expected_home = diag.home,
 		.resolved_target = quad.resolved_target,
 		.old_stored = old_stored_now,
 		.default_home = default_home,
@@ -306,18 +343,15 @@ static int begin_migration(uint8_t origin, bool clear, uint8_t channel_number,
 	memset(&last_begin_reject, 0, sizeof(last_begin_reject));
 	err = nini_channel_begin(&channel, &request, k_uptime_get());
 	if (err != 0) {
-		struct esb_nini_reject_info rej;
-		uint32_t bits = err == -EINVAL ? ESB_NINI_R_BAD_TUPLE
-					       : ESB_NINI_R_STATE_ACTIVE;
-		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_PARAM, err, bits,
-					  &diag0);
+		uint32_t bits = err == -EINVAL ? ESB_NINI_R_BAD_TUPLE : ESB_NINI_R_STATE_ACTIVE;
+		nini_build_adapter_reject(&out->rej, NINI_REJECT_STAGE_PARAM, err, bits, &diag);
 		last_begin_err = err;
-		last_begin_reject = rej;
+		last_begin_reject = out->rej;
 		if (channel.state == NINI_CHANNEL_IDLE) {
 			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
 		}
+		out->err = err;
 		k_mutex_unlock(&channel_lock);
-		nini_channel_esb_print_reject(src, err, &rej);
 		return err;
 	}
 	k_mutex_unlock(&channel_lock);
@@ -337,20 +371,115 @@ static int begin_migration(uint8_t origin, bool clear, uint8_t channel_number,
 	struct esb_nini_reject_info rej;
 	memset(&rej, 0, sizeof(rej));
 	err = esb_nini_channel_request(&esb_req, &rej);
-	struct nini_after_result after;
-	nini_after_request_result(generation, err, &rej, &after);
-	if (after.cancel) {
-		if (!esb_nini_channel_cancel(after.cancel_gen)) {
+	out->generation = generation;
+	out->err = err;
+	out->rej = rej;
+	nini_after_request_result(generation, err, &rej, &out->after);
+	if (out->after.cancel) {
+		if (!esb_nini_channel_cancel(out->after.cancel_gen)) {
 			LOG_WRN("nini: cancel gen=%u not pending after register",
-				after.cancel_gen);
+				out->after.cancel_gen);
 		}
 	}
-	sync_hold();
-	if (err != 0) {
-		nini_channel_esb_print_reject(src, err, &rej);
+	if (err == 0 && from_defer) {
+		k_mutex_lock(&channel_lock, K_FOREVER);
+		nini_defer.active = false;
+		k_mutex_unlock(&channel_lock);
 	}
-	if (after.terminal) {
-		nini_report_terminal(&after.rep);
+	sync_hold();
+	return err;
+}
+
+static int begin_migration(uint8_t origin, bool clear, uint8_t channel_number,
+			   const char *src)
+{
+	struct esb_nini_diag_info diag0;
+	esb_nini_get_diag_info(&diag0);
+
+	if (!clear && channel_number > 100) {
+		struct esb_nini_reject_info rej;
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_PARAM, -EINVAL,
+					  ESB_NINI_R_BAD_PARAM, &diag0);
+		k_mutex_lock(&channel_lock, K_FOREVER);
+		last_begin_err = -EINVAL;
+		last_begin_reject = rej;
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
+		}
+		k_mutex_unlock(&channel_lock);
+		nini_channel_esb_print_reject(src, -EINVAL, &rej);
+		return -EINVAL;
+	}
+
+	const uint32_t required_mask = diag0.active_mask & 0xffffu;
+	bool busy_fsm;
+	bool busy_defer;
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	busy_fsm = nini_channel_is_active(&channel);
+	busy_defer = nini_defer.active;
+	if (busy_fsm || busy_defer) {
+		struct esb_nini_reject_info rej;
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
+					  ESB_NINI_R_STATE_ACTIVE, &diag0);
+		last_begin_err = -EBUSY;
+		last_begin_reject = rej;
+		k_mutex_unlock(&channel_lock);
+		nini_channel_esb_print_reject(src, -EBUSY, &rej);
+		if (busy_defer && !busy_fsm) {
+			printk(" hint: a migration is queued; run 'channelauto status' or 'channelauto off'\n");
+		}
+		return -EBUSY;
+	}
+	if (origin == NINI_CHANNEL_TEST && required_mask == 0) {
+		struct esb_nini_reject_info rej;
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
+					  ESB_NINI_R_NO_ACTIVE_PEERS, &diag0);
+		last_begin_err = -EBUSY;
+		last_begin_reject = rej;
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
+		}
+		k_mutex_unlock(&channel_lock);
+		nini_channel_esb_print_reject(src, -EBUSY, &rej);
+		return -EBUSY;
+	}
+	k_mutex_unlock(&channel_lock);
+
+	struct nini_attempt att;
+	int err = start_forward_try(origin, clear, channel_number, false, &att);
+	if (err == 0) {
+		return 0;
+	}
+	if (nini_defer_eligible(err, &att.rej)) {
+		int64_t now = k_uptime_get();
+		k_mutex_lock(&channel_lock, K_FOREVER);
+		nini_defer.active = true;
+		nini_defer.origin = origin;
+		nini_defer.clear = clear;
+		nini_defer.target = channel_number;
+		nini_defer.src = src;
+		nini_defer.started_ms = now;
+		nini_defer.next_attempt_ms = now + NINI_DEFER_RETRY_MS;
+		nini_defer.last_err = err;
+		nini_defer.last_rej = att.rej;
+		last_begin_err = 0;
+		memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_NONE;
+		}
+		k_mutex_unlock(&channel_lock);
+		sync_hold();
+		uint32_t bits = att.rej.reason_bits;
+		printk("NINI defer: queued src=%s target=%u clear=%u max_ms=%u bits=0x%05lx\n",
+		       src ? src : "?", channel_number, clear ? 1u : 0u,
+		       (unsigned)NINI_DEFER_TIMEOUT_MS, (unsigned long)bits);
+		LOG_WRN("NINI defer: queued src=%s target=%u err=%d bits=0x%05lx",
+			src ? src : "?", channel_number, err, (unsigned long)bits);
+		return -EAGAIN;
+	}
+	nini_channel_esb_print_reject(src, err, &att.rej);
+	if (att.after.terminal) {
+		nini_report_terminal(&att.after.rep);
 	}
 	return err;
 }
@@ -373,12 +502,28 @@ int nini_channel_esb_on(void)
 
 void nini_channel_esb_off(void)
 {
+	bool defer_cancelled = false;
+	int64_t now = k_uptime_get();
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	if (nini_defer.active && channel.state == NINI_CHANNEL_IDLE) {
+		nini_defer.active = false;
+		channel.last_result = NINI_CHANNEL_RESULT_CANCELLED;
+		channel.cancel_origin = NINI_CHANNEL_CANCEL_USER_OFF;
+		last_begin_err = 0;
+		memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+		defer_cancelled = true;
+	}
+	k_mutex_unlock(&channel_lock);
+	if (defer_cancelled) {
+		sync_hold();
+		printk("NINI defer: cancelled by off\n");
+		return;
+	}
 	struct nini_terminal_report rep;
 	rep.needed = false;
 	bool cancel_esb = false;
 	uint32_t generation = 0;
 	enum nini_channel_state prev_state;
-	int64_t now = k_uptime_get();
 	k_mutex_lock(&channel_lock, K_FOREVER);
 	prev_state = channel.state;
 	cancel_esb = nini_channel_cancel_ex(&channel, now, NINI_CHANNEL_CANCEL_USER_OFF);
@@ -404,7 +549,7 @@ void nini_channel_esb_off(void)
 bool nini_channel_esb_is_active(void)
 {
 	k_mutex_lock(&channel_lock, K_FOREVER);
-	bool active = nini_channel_is_active(&channel);
+	bool active = nini_channel_is_active(&channel) || nini_defer.active;
 	k_mutex_unlock(&channel_lock);
 	return active;
 }
@@ -446,6 +591,10 @@ struct nini_channel_status nini_channel_esb_status(void)
 	st.last_rollback_err = last_rollback_err;
 	st.last_commit_errno = last_commit_errno;
 	st.last_begin_reject = last_begin_reject;
+	st.deferred = nini_defer.active;
+	st.defer_target = nini_defer.target;
+	st.defer_last_err = nini_defer.last_err;
+	st.defer_last_bits = nini_defer.last_rej.reason_bits;
 	k_mutex_unlock(&channel_lock);
 	st.now_ms = now;
 	st.diag = diag;
@@ -506,6 +655,13 @@ void nini_channel_esb_print_reject(const char *src, int err,
 	if (rej->reason_bits & ESB_NINI_R_STATE_ACTIVE) {
 		printk(" hint: query 'channelauto status', wait or run 'channelauto off'\n");
 	}
+	if (rej->reason_bits & ESB_NINI_R_RELAY_GUARD) {
+		if (esb_nini_relay_force_active()) {
+			printk(" hint: relay force active; run 'relay auto' or 'relay off' first\n");
+		} else {
+			printk(" hint: relay auto layout busy; migration queues up to 20s\n");
+		}
+	}
 	LOG_WRN("NINI reject: src=%s err=%d stage=%u bits=0x%05lx", source, err,
 		(unsigned)rej->stage, (unsigned long)rej->reason_bits);
 }
@@ -519,6 +675,162 @@ static bool nini_rollback_log_due(uint32_t bits)
 	last_rollback_log_ms = now;
 	last_rollback_log_bits = bits;
 	return true;
+}
+
+/* 排队请求推进：超时/force 中止/400ms 重试；锁内只读写标量，锁外调 ESB 与打印。 */
+static void nini_defer_step(void)
+{
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	bool active = nini_defer.active;
+	int64_t started = nini_defer.started_ms;
+	int64_t next_attempt = nini_defer.next_attempt_ms;
+	uint8_t origin = nini_defer.origin;
+	bool clear = nini_defer.clear;
+	uint8_t target = nini_defer.target;
+	const char *src = nini_defer.src;
+	k_mutex_unlock(&channel_lock);
+	if (!active) {
+		return;
+	}
+	int64_t now = k_uptime_get();
+	if (now - started >= NINI_DEFER_TIMEOUT_MS) {
+		struct esb_nini_reject_info rej;
+		const char *src_saved = NULL;
+		int err_saved = 0;
+		uint8_t target_saved = 0;
+		bool did = false;
+		k_mutex_lock(&channel_lock, K_FOREVER);
+		if (nini_defer.active) {
+			nini_defer.active = false;
+			last_begin_err = 0;
+			memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+			if (channel.state == NINI_CHANNEL_IDLE) {
+				channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
+			}
+			rej = nini_defer.last_rej;
+			err_saved = nini_defer.last_err;
+			src_saved = nini_defer.src;
+			target_saved = nini_defer.target;
+			did = true;
+		}
+		k_mutex_unlock(&channel_lock);
+		if (!did) {
+			return;
+		}
+		sync_hold();
+		printk("NINI defer: timeout max_ms=%u target=%u err=%d\n",
+		       (unsigned)NINI_DEFER_TIMEOUT_MS, target_saved, err_saved);
+		LOG_WRN("NINI defer: timeout target=%u err=%d bits=0x%05lx",
+			target_saved, err_saved, (unsigned long)rej.reason_bits);
+		nini_channel_esb_print_reject(src_saved, err_saved, &rej);
+		return;
+	}
+	if (now < next_attempt) {
+		return;
+	}
+	bool still_active = false;
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	if (nini_defer.active) {
+		nini_defer.next_attempt_ms = now + NINI_DEFER_RETRY_MS;
+		still_active = true;
+	}
+	k_mutex_unlock(&channel_lock);
+	if (!still_active) {
+		return;
+	}
+	if (esb_nini_relay_force_active()) {
+		struct esb_nini_reject_info rej;
+		struct esb_nini_diag_info diag;
+		esb_nini_get_diag_info(&diag);
+		nini_build_adapter_reject(&rej, NINI_REJECT_STAGE_ADAPTER, -EBUSY,
+					  ESB_NINI_R_RELAY_GUARD, &diag);
+		bool did = false;
+		k_mutex_lock(&channel_lock, K_FOREVER);
+		if (nini_defer.active) {
+			nini_defer.active = false;
+			nini_defer.last_err = -EBUSY;
+			nini_defer.last_rej = rej;
+			last_begin_err = 0;
+			memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+			if (channel.state == NINI_CHANNEL_IDLE) {
+				channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
+			}
+			did = true;
+		}
+		k_mutex_unlock(&channel_lock);
+		if (did) {
+			sync_hold();
+			printk("NINI defer: aborted (relay force) target=%u err=%d\n",
+			       target, -EBUSY);
+			LOG_WRN("NINI defer: aborted (relay force) target=%u bits=0x%05lx",
+				target, (unsigned long)rej.reason_bits);
+			nini_channel_esb_print_reject(src, -EBUSY, &rej);
+		}
+		return;
+	}
+	struct nini_attempt att;
+	int err = start_forward_try(origin, clear, target, true, &att);
+	if (att.skipped) {
+		sync_hold();
+		return;
+	}
+	if (err == 0) {
+		int64_t elapsed = now - started;
+		printk("NINI defer: starting after_ms=%lld target=%u gen=%u\n",
+		       (long long)elapsed, target, att.generation);
+		LOG_INF("NINI defer: starting target=%u gen=%u after_ms=%lld",
+			target, att.generation, (long long)elapsed);
+		return;
+	}
+	bool deferrable = nini_defer_eligible(err, &att.rej);
+	bool cancelled = false;
+	bool aborted = false;
+	struct esb_nini_reject_info rej_out;
+	uint8_t target_out = target;
+	const char *src_out = src;
+	memset(&rej_out, 0, sizeof(rej_out));
+	k_mutex_lock(&channel_lock, K_FOREVER);
+	if (!nini_defer.active) {
+		cancelled = true;
+	} else if (deferrable) {
+		nini_defer.last_err = err;
+		nini_defer.last_rej = att.rej;
+		last_begin_err = 0;
+		memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_NONE;
+		}
+	} else {
+		nini_defer.active = false;
+		nini_defer.last_err = err;
+		nini_defer.last_rej = att.rej;
+		last_begin_err = 0;
+		memset(&last_begin_reject, 0, sizeof(last_begin_reject));
+		if (channel.state == NINI_CHANNEL_IDLE) {
+			channel.last_result = NINI_CHANNEL_RESULT_ADMISSION_REJECTED;
+		}
+		rej_out = att.rej;
+		target_out = nini_defer.target;
+		src_out = nini_defer.src;
+		aborted = true;
+	}
+	k_mutex_unlock(&channel_lock);
+	if (cancelled) {
+		sync_hold();
+		return;
+	}
+	sync_hold();
+	if (deferrable) {
+		LOG_WRN("NINI defer: retry err=%d bits=0x%05lx target=%u", err,
+			(unsigned long)att.rej.reason_bits, target);
+		return;
+	}
+	if (aborted) {
+		printk("NINI defer: aborted target=%u err=%d\n", target_out, err);
+		LOG_WRN("NINI defer: aborted target=%u err=%d bits=0x%05lx",
+			target_out, err, (unsigned long)rej_out.reason_bits);
+		nini_channel_esb_print_reject(src_out, err, &rej_out);
+	}
 }
 
 /* 固定 100ms tick：锁外采现场→短锁纯 tick/取消/记录→锁外 ESB 请求与 rebase。 */
@@ -624,6 +936,7 @@ static void channel_step(void)
 	}
 	sync_hold();
 	nini_report_terminal(&rep);
+	nini_defer_step();
 }
 
 static void channel_thread(void *a, void *b, void *c)
@@ -649,7 +962,9 @@ void nini_channel_esb_init(const uint8_t identity[6])
 	memset(&last_begin_reject, 0, sizeof(last_begin_reject));
 	last_rollback_err = 0;
 	last_commit_errno = 0;
+	memset(&nini_defer, 0, sizeof(nini_defer));
 	k_mutex_unlock(&channel_lock);
 	esb_set_nini_migration_result_cb(nini_channel_commit);
+	sync_hold();
 	k_sem_give(&channel_started);
 }

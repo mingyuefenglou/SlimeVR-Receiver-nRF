@@ -233,6 +233,12 @@ static void print_channelauto_status(void)
 	printk("  Moves use local loss and energy evidence, not identity-based turn-taking.\n");
 }
 #else
+static void nini_channelauto_off_cmd(void)
+{
+	nini_channel_esb_off();
+	printk("Off: pre-apply cancel or mark committed unverified (or clear software RADIO_FAULT); see channelauto status\n");
+}
+
 static void print_channelauto_status(void)
 {
 	struct nini_channel_status st = nini_channel_esb_status();
@@ -274,6 +280,11 @@ static void print_channelauto_status(void)
 	if (st.last_begin_err != 0) {
 		nini_channel_esb_print_reject("last-begin", st.last_begin_err,
 					      &st.last_begin_reject);
+	}
+	if (st.deferred) {
+		printk(" defer: queued target=%u last_err=%d bits=0x%05lx\n",
+		       (unsigned)st.defer_target, st.defer_last_err,
+		       (unsigned long)st.defer_last_bits);
 	}
 }
 #endif
@@ -331,8 +342,8 @@ static void print_help(void)
 		"    send all channel <n>     Migrate receiver and all active trackers to channel n\n"
 		"    send all clearchannel    Migrate all back to default channel\n"
 		"  channelauto status         Show NINI migration state/result/reject/hw snapshot\n"
-		"  channelauto test [<0-100>|clearchannel]  Run one migration transaction\n"
-		"  channelauto off            Cancel pre-apply migration or clear software RADIO_FAULT\n"
+		"  channelauto test [<0-100>|clearchannel]  Run one migration transaction (queues up to 20s if relay/RF busy; bare test = home+2)\n"
+		"  channelauto off            Cancel pre-apply or queued migration, or clear software RADIO_FAULT\n"
 		"  channelauto on             Not built in this build (ENOTSUP)\n"
 		"\n"
 	);
@@ -1293,13 +1304,23 @@ static void console_thread(void)
 				if (arg2) {
 					printk("Usage: channelauto off\n");
 				} else {
-					nini_channel_esb_off();
-					printk("Off: pre-apply cancel or mark committed unverified (or clear software RADIO_FAULT); see channelauto status\n");
+					nini_channelauto_off_cmd();
 				}
 			} else if (strcmp(arg, "test") == 0) {
-				if (arg2 && strcmp(arg2, "clearchannel") == 0) {
+				if (arg2 && strcmp(arg2, "status") == 0) {
+					printk("Hint: use 'channelauto status' (test is not a query)\n");
+					print_channelauto_status();
+				} else if (arg2 && strcmp(arg2, "off") == 0) {
+					nini_channelauto_off_cmd();
+					printk("Hint: use 'channelauto off'\n");
+				} else if (arg2 && strcmp(arg2, "on") == 0) {
+					printk("Hint: use 'channelauto on'\n");
+					printk("channelauto on: automatic policy is not built in this build (ENOTSUP)\n");
+				} else if (arg2 && strcmp(arg2, "clearchannel") == 0) {
 					int err = nini_channel_esb_test(0, true);
-					if (err) {
+					if (err == -EAGAIN) {
+						printk("channelauto test clearchannel: queued (relay/RF busy; waiting up to 20s; see channelauto status)\n");
+					} else if (err) {
 						printk("channelauto test clearchannel: rejected err=%d (see NINI reject above)\n",
 						       err);
 					} else {
@@ -1322,7 +1343,10 @@ static void console_thread(void)
 							}
 						}
 						int err = nini_channel_esb_test((uint8_t)channel, false);
-						if (err) {
+						if (err == -EAGAIN) {
+							printk("channelauto test %ld: queued (relay/RF busy; waiting up to 20s; see channelauto status)\n",
+							       channel);
+						} else if (err) {
 							printk("channelauto test %ld: rejected err=%d (see NINI reject above)\n",
 							       channel, err);
 						} else {

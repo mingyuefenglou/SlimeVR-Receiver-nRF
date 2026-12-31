@@ -292,6 +292,7 @@ static void tdma_loss_reset_windows(void)
 
 static bool esb_initialized;
 static atomic_t radio_operation_busy;
+static atomic_t nini_relay_auto_pause;
 static atomic_t channel_change_pending;
 static int64_t channel_change_timeout;
 
@@ -1428,6 +1429,7 @@ static void tdma_recalculate(bool forced)
 		uint32_t relay_mask = tdma_admissible_mask(new_mask);
 		/* Value 2 is our own relay control TX; only value 1 (other radio ops / fault) suspends relay. */
 		bool relay_requested = relay_control_ready && atomic_get(&radio_operation_busy) != 1
+			&& !(relay_user_mode == RELAY_MODE_AUTO && atomic_get(&nini_relay_auto_pause) != 0)
 			&& !esb_relay_ota_held_locked(now) && !receiver_ota_is_active()
 			&& !data_collect_is_active() && !data_collect_batch_is_active()
 			&& now >= relay_query_until && relay_roster_eligible(new_mask)
@@ -2941,7 +2943,9 @@ static void esb_stats_thread(void)
 			int64_t relay_now = k_uptime_get();
 			uint32_t relay_now_ms = (uint32_t)relay_now;
 			bool ota_held = esb_relay_ota_held_locked(relay_now);
-			bool relay_enabled = mode != RELAY_MODE_OFF && !ota_held;
+			bool nini_pause = mode == RELAY_MODE_AUTO
+				&& atomic_get(&nini_relay_auto_pause) != 0;
+			bool relay_enabled = mode != RELAY_MODE_OFF && !ota_held && !nini_pause;
 			if (relay_enabled != relay_coord.enabled) {
 				relay_coord_set_enabled(&relay_coord, relay_enabled);
 				if (relay_enabled) {
@@ -2953,7 +2957,7 @@ static void esb_stats_thread(void)
 				relay_member_diag.planned_power_down_mask = planned_power_down & tdma_active_mask;
 				relay_query_protected_mask &= ~relay_member_diag.planned_power_down_mask;
 				relay_coord_fence_native(&relay_coord, relay_now_ms);
-			} else {
+			} else if (!nini_pause) {
 				(void)relay_coord_tick(&relay_coord, (uint16_t)tdma_active_mask, relay_now_ms);
 				struct esb_auto_loss_snapshot auto_evidence;
 				esb_get_auto_loss_snapshot(&auto_evidence);
@@ -7202,6 +7206,32 @@ bool esb_nini_migration_business_active(void)
 void esb_nini_set_migration_hold(bool hold)
 {
 	atomic_set(&nini_migration_hold, hold ? 1 : 0);
+}
+
+void esb_nini_set_relay_auto_pause(bool pause)
+{
+#if defined(CONFIG_RELAY)
+	int64_t now_ms = k_uptime_get();
+#endif
+	unsigned int key = irq_lock();
+	bool was = atomic_get(&nini_relay_auto_pause) != 0;
+	atomic_set(&nini_relay_auto_pause, pause ? 1 : 0);
+#if defined(CONFIG_RELAY)
+	if (pause && !was) {
+		relay_coord_fence_native(&relay_coord, (uint32_t)now_ms);
+	}
+#endif
+	irq_unlock(key);
+	(void)was;
+}
+
+bool esb_nini_relay_force_active(void)
+{
+#if defined(CONFIG_RELAY)
+	return relay_user_mode == RELAY_MODE_FORCE;
+#else
+	return false;
+#endif
 }
 
 bool esb_nini_radio_fault(void)

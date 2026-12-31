@@ -356,6 +356,10 @@ bool esb_nini_migration_business_active(void);
 /* NINI 活动期持有软互斥闸：外部非集合替换的射频操作（rssi_scan/本机 channel/
  * 上游 auto）返回 -EBUSY；NINI 自己的迁移与 OTA/raw 不受该闸阻拦。 */
 void esb_nini_set_migration_hold(bool hold);
+/* NINI 迁移排队/进行期暂停 relay AUTO（不改用户模式、不关闭 relay），
+ * 释放后沿用既有 native 4s 重入栅栏；manual relay force 不受影响。 */
+void esb_nini_set_relay_auto_pause(bool pause);
+bool esb_nini_relay_force_active(void);
 bool esb_nini_radio_fault(void);
 uint8_t esb_nini_radio_startup_state(void);
 uint8_t esb_get_receiver_channel_stored(void);

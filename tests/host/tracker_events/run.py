@@ -200,7 +200,7 @@ def main():
             tdma_dynamic_slot_ticks tdma_active_mask tdma_cap_level tdma_published_cap_level
             tdma_loss_trigger_streak_ticks tdma_loss_recover_streak_ticks
             tdma_loss_probe_streak_ticks tdma_loss_sweep_streak_ticks tdma_loss_pool_received tdma_loss_pool_gaps
-            tdma_loss_pool_ticks tracker_roster_revision'''.split()
+            tdma_loss_pool_ticks tracker_roster_revision nini_relay_auto_pause'''.split()
         def layout_declarations(esb, relay):
             declarations = '\n'.join([
                 layout_constants,

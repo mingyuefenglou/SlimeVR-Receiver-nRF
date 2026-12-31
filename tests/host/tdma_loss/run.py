@@ -144,6 +144,7 @@ def production_bodies(source, header=''):
         source, re.MULTILINE,
     ))
     declarations += '\n' + declaration(source, 'tdma_cap_ladder')
+    declarations += '\n' + declaration(source, 'nini_relay_auto_pause')
     declarations += '\n' + diagnostic_loss_declarations(source, (
         'tdma_last_loss_step_ms', 'tdma_loss_last_permille',
     ))

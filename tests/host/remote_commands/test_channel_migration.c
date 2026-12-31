@@ -1975,7 +1975,16 @@ static void test_ota_relay_exit_gating(void)
     ota = ota_target = ota_payload = false;
 }
 
+static void test_map_esb_channel_err(void) {
+    assert(map_esb_channel_err(0) == RCV_HID_ST_STARTED);
+    assert(map_esb_channel_err(-EBUSY) == RCV_HID_ST_EBUSY);
+    assert(map_esb_channel_err(-EAGAIN) == RCV_HID_ST_QUEUED);
+    assert(map_esb_channel_err(-EINVAL) == RCV_HID_ST_EINVAL);
+    assert(map_esb_channel_err(-EIO) == RCV_HID_ST_EINVAL);
+}
+
 int main(void) {
+    test_map_esb_channel_err();
     test_blocked_pose_receipt();
     test_consecutive_hid_stages();
     test_hid_reserved_pongs(false);

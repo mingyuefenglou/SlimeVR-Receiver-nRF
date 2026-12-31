@@ -20,6 +20,7 @@ static void reset_fixture(void)
 	memset(&radio_operation_busy, 0, sizeof(radio_operation_busy));
 	radio_startup_state = ESB_RADIO_READY;
 	nini_migration_hold = 0;
+	atomic_set(&nini_relay_auto_pause, 0);
 	tdma_shadow_desired_mask = 1;
 	tdma_shadow_pending_join_mask = 0;
 	tdma_shadow_pending_leave_mask = 0;
@@ -424,6 +425,22 @@ static void test_diag_and_rollback_request_fields(void)
 	assert(!esb_nini_radio_fault() && esb_nini_radio_startup_state() == ESB_RADIO_READY);
 }
 
+static void test_relay_auto_pause_atomic(void)
+{
+	reset_fixture();
+	assert(atomic_get(&nini_relay_auto_pause) == 0);
+	esb_nini_set_relay_auto_pause(true);
+	assert(atomic_get(&nini_relay_auto_pause) == 1);
+	esb_nini_set_relay_auto_pause(true);
+	assert(atomic_get(&nini_relay_auto_pause) == 1);
+	esb_nini_set_relay_auto_pause(false);
+	assert(atomic_get(&nini_relay_auto_pause) == 0);
+	esb_nini_set_relay_auto_pause(false);
+	assert(atomic_get(&nini_relay_auto_pause) == 0);
+	/* 无 CONFIG_RELAY 构建：force getter 恒 false */
+	assert(!esb_nini_relay_force_active());
+}
+
 int main(void)
 {
 	test_reject_bits();
@@ -431,6 +448,7 @@ int main(void)
 	test_channel_change_start_guard_and_hold();
 	test_poll_outcomes_and_cancel();
 	test_diag_and_rollback_request_fields();
+	test_relay_auto_pause_atomic();
 	printf("nini_channel_esb: all tests passed\n");
 	return 0;
 }
